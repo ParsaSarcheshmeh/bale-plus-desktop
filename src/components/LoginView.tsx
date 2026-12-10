@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { MessageCircle, ShieldCheck, ArrowLeft, Bot, Sparkles } from 'lucide-react';
+import { ShieldCheck, ArrowLeft, Bot, Sparkles } from 'lucide-react';
+import appIcon from '../assets/app-icon.png';
 import type { AuthStepResponse, ChatDialog } from '../types';
 
 interface Props {
@@ -104,9 +105,7 @@ export function LoginView({ onAuthenticated }: Props) {
     <div className="auth-stage">
       <div className="auth-card">
         <div className="auth-brand">
-          <div className="bale-logo-badge">
-            <MessageCircle size={28} />
-          </div>
+          <img src={appIcon} alt="Bale" className="bale-logo-badge" style={{ background: 'transparent' }} />
           <div>
             <div className="auth-title">بله دسکتاپ (نسخه حریم خصوصی)</div>
             <div className="auth-sub">کلاینت غیررسمی Rust + gRPC-Web بدون تله‌متری</div>

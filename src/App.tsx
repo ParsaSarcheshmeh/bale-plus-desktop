@@ -5,7 +5,6 @@ import {
   CheckCheck,
   CreditCard,
   LogOut,
-  MessageCircle,
   Moon,
   Paperclip,
   Play,
@@ -22,6 +21,7 @@ import {
 } from 'lucide-react';
 import { LoginView } from './components/LoginView';
 import { PrivacyDrawer } from './components/PrivacyDrawer';
+import appIcon from './assets/app-icon.png';
 import type { ChatDialog, ChatMessage, PrivacySnapshot, StoredSession } from './types';
 
 const FOLDERS = [
@@ -189,9 +189,7 @@ export function App() {
         <div className="sidebar-top">
           <div className="brand-bar">
             <div className="brand-left">
-              <div className="brand-mini-icon">
-                <MessageCircle size={19} />
-              </div>
+              <img src={appIcon} alt="Bale" className="brand-mini-icon" style={{ background: 'transparent' }} />
               <div>
                 <div className="brand-name">بله</div>
                 <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
