@@ -537,9 +537,12 @@ impl BaleEngine {
         let hashes = self.peer_hashes.lock().await;
         let group_types: HashMap<i32, i32> = decoded.groups.iter().map(|g| (g.id, g.group_type)).collect();
         let bot_flags: HashMap<i32, bool> = decoded.users.iter().map(|u| (u.id, u.is_bot)).collect();
-        let existing_msgs: HashMap<String, Vec<ChatMessage>> = {
+        let (existing_msgs, existing_pinned): (HashMap<String, Vec<ChatMessage>>, HashMap<String, bool>) = {
             let prev = self.dialogs.lock().await;
-            prev.iter().map(|d| (d.id.clone(), d.messages.clone())).collect()
+            (
+                prev.iter().map(|d| (d.id.clone(), d.messages.clone())).collect(),
+                prev.iter().map(|d| (d.id.clone(), d.pinned)).collect(),
+            )
         };
 
         let dialogs: Vec<ChatDialog> = decoded
@@ -570,6 +573,7 @@ impl BaleEngine {
 
                 let id = format!("{}:{}:{}", d.peer_type, d.peer_id, hash);
                 let cached_msgs = existing_msgs.get(&id).cloned().unwrap_or_default();
+                let is_pinned = *existing_pinned.get(&id).unwrap_or(&false);
 
                 ChatDialog {
                     id,
@@ -584,7 +588,7 @@ impl BaleEngine {
                     },
                     last_time: format_bale_time(d.date),
                     unread: d.unread_count.max(0) as u32,
-                    pinned: false,
+                    pinned: is_pinned,
                     verified: false,
                     online: false,
                     subtitle: "متصل از طریق WebSocket امن بله".to_string(),
@@ -627,9 +631,15 @@ impl BaleEngine {
         let my_id = self.session.lock().await.user_id.unwrap_or(0) as i32;
         let names = self.peer_names.lock().await;
 
-        let messages: Vec<ChatMessage> = history
+        let mut ordered = history;
+        if ordered.iter().any(|h| h.date > 0) {
+            ordered.sort_by_key(|h| h.date);
+        } else {
+            ordered.reverse();
+        }
+
+        let messages: Vec<ChatMessage> = ordered
             .into_iter()
-            .rev()
             .map(|h| {
                 let outgoing = my_id != 0 && h.sender_uid == my_id;
                 let sender = if outgoing {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
@@ -8,6 +8,8 @@ import {
   Bookmark,
   Check,
   CheckCheck,
+  ChevronDown,
+  ChevronUp,
   Download,
   Forward,
   Menu,
@@ -15,18 +17,18 @@ import {
   MoreVertical,
   PanelRight,
   Paperclip,
+  Pause,
   Pencil,
   Pin,
   Play,
-  Pause,
   RefreshCw,
   Reply,
   Search,
   Send,
   ShieldCheck,
   Smile,
-  Square,
   Trash2,
+  UploadCloud,
   X,
 } from 'lucide-react';
 import { ChatInfoPanel } from './components/ChatInfoPanel';
@@ -72,6 +74,51 @@ function playSubtlePop() {
   }
 }
 
+function highlightPart(segment: string, query: string, keyPrefix: string): ReactNode {
+  if (!query.trim()) return segment;
+  const q = query.trim();
+  const lowerSeg = segment.toLowerCase();
+  const lowerQ = q.toLowerCase();
+  const out: ReactNode[] = [];
+  let cursor = 0;
+  let idx = lowerSeg.indexOf(lowerQ, cursor);
+  while (idx !== -1) {
+    if (idx > cursor) out.push(segment.slice(cursor, idx));
+    out.push(
+      <mark key={`${keyPrefix}-${idx}`} className="tg-search-hit">
+        {segment.slice(idx, idx + q.length)}
+      </mark>
+    );
+    cursor = idx + q.length;
+    idx = lowerSeg.indexOf(lowerQ, cursor);
+  }
+  if (cursor < segment.length) out.push(segment.slice(cursor));
+  return out.length > 0 ? out : segment;
+}
+
+function renderRichMessageText(text: string, query: string): ReactNode {
+  const urlRx = /(https?:\/\/[^\s]+)/gi;
+  const parts = text.split(urlRx);
+  return parts.map((part, i) => {
+    if (/^https?:\/\//i.test(part)) {
+      return (
+        <a
+          key={`url-${i}`}
+          href={part}
+          target="_blank"
+          rel="noreferrer"
+          className="tg-msg-link"
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          {highlightPart(part, query, `u${i}`)}
+        </a>
+      );
+    }
+    return <span key={`txt-${i}`}>{highlightPart(part, query, `t${i}`)}</span>;
+  });
+}
+
 export function App() {
   const [session, setSession] = useState<StoredSession | null>(null);
   const [dialogs, setDialogs] = useState<ChatDialog[]>([]);
@@ -80,12 +127,14 @@ export function App() {
   const [search, setSearch] = useState<string>('');
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
   const [chatSearchQuery, setChatSearchQuery] = useState('');
+  const [searchHitIndex, setSearchHitIndex] = useState(0);
 
   // Composer, drafts, reply, edit & voice recorder
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [replyToMsg, setReplyToMsg] = useState<ChatMessage | null>(null);
   const [editingMsg, setEditingMsg] = useState<ChatMessage | null>(null);
   const [editedIds, setEditedIds] = useState<Record<string, boolean>>({});
+  const [newMsgIds, setNewMsgIds] = useState<Record<string, boolean>>({});
   const [isRecording, setIsRecording] = useState(false);
   const [recordSecs, setRecordSecs] = useState(0);
   const [playingVoiceId, setPlayingVoiceId] = useState<string | null>(null);
@@ -107,17 +156,42 @@ export function App() {
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
   const [loadingChat, setLoadingChat] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [unreadWhileUp, setUnreadWhileUp] = useState(0);
+  const [isDragOver, setIsDragOver] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null);
   const [toast, setToast] = useState<string>('');
 
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const scrollBoxRef = useRef<HTMLDivElement>(null);
+  const messagesColRef = useRef<HTMLDivElement>(null);
+  const isAtBottomRef = useRef<boolean>(true);
+  const forceBottomUntilRef = useRef<number>(Date.now() + 1800);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeIdRef = useRef<string>('');
-  const folderRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   activeIdRef.current = activeId;
+
+  const snapToBottom = useCallback((smooth = false) => {
+    const box = scrollBoxRef.current;
+    if (!box) return;
+    if (smooth) {
+      box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' });
+    } else {
+      box.scrollTop = box.scrollHeight;
+    }
+  }, []);
+
+  const lockBottomWindow = useCallback(
+    (ms = 1600) => {
+      isAtBottomRef.current = true;
+      forceBottomUntilRef.current = Date.now() + ms;
+      setShowScrollBottom(false);
+      setUnreadWhileUp(0);
+      snapToBottom(false);
+    },
+    [snapToBottom]
+  );
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -150,6 +224,8 @@ export function App() {
         setDialogs(list);
         if (list.length > 0) {
           setActiveId(list[0].id);
+          isAtBottomRef.current = true;
+          forceBottomUntilRef.current = Date.now() + 2000;
           if (s.mode === 'user') {
             setLoadingChat(true);
             try {
@@ -170,7 +246,16 @@ export function App() {
       if (current) {
         const msgs = await invoke<ChatMessage[]>('get_chat_history', { chatId: current }).catch(() => null);
         if (msgs) {
-          setDialogs((prev) => prev.map((x) => (x.id === current ? { ...x, messages: msgs } : x)));
+          setDialogs((prev) =>
+            prev.map((x) => {
+              if (x.id !== current) return x;
+              const diff = Math.max(0, msgs.length - x.messages.length);
+              if (diff > 0 && !isAtBottomRef.current) {
+                setUnreadWhileUp((u) => u + diff);
+              }
+              return { ...x, messages: msgs };
+            })
+          );
         }
       }
     });
@@ -261,35 +346,70 @@ export function App() {
     }
   };
 
-  const visibleMessages = useMemo(() => {
-    if (!activeChat) return [];
-    if (!chatSearchQuery.trim()) return activeChat.messages;
+  const messages = activeChat?.messages ?? [];
+
+  const searchMatches = useMemo(() => {
     const q = chatSearchQuery.trim().toLowerCase();
-    return activeChat.messages.filter(
-      (m) => m.text.toLowerCase().includes(q) || (m.media?.file_name.toLowerCase().includes(q) ?? false)
-    );
-  }, [activeChat, chatSearchQuery]);
+    if (!q) return [];
+    return messages
+      .filter((m) => m.text.toLowerCase().includes(q) || (m.media?.file_name.toLowerCase().includes(q) ?? false))
+      .map((m) => m.id);
+  }, [messages, chatSearchQuery]);
 
   const pinnedMessage = useMemo(() => {
-    if (!activeChat || activeChat.messages.length === 0) return null;
+    if (!activeChat || messages.length === 0) return null;
     const customId = pinnedMsgByChat[activeChat.id];
     if (customId === '__NONE__') return null;
-    if (customId) return activeChat.messages.find((m) => m.id === customId) ?? null;
-    return activeChat.category === 'channel' || activeChat.category === 'group' ? activeChat.messages[0] : null;
-  }, [activeChat, pinnedMsgByChat]);
+    if (customId) return messages.find((m) => m.id === customId) ?? null;
+    return activeChat.category === 'channel' || activeChat.category === 'group' ? messages[0] : null;
+  }, [activeChat, messages, pinnedMsgByChat]);
 
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
-  }, [activeChat?.id, activeChat?.messages.length]);
-
-  const jumpToMessage = (msgId: string) => {
+  const jumpToMessage = useCallback((msgId: string) => {
     const el = document.getElementById(`msg-${msgId}`);
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       setFlashedMsgId(msgId);
       setTimeout(() => setFlashedMsgId((prev) => (prev === msgId ? null : prev)), 1300);
     }
-  };
+  }, []);
+
+  // Jump to newest match when typing in-chat search
+  useEffect(() => {
+    if (searchMatches.length > 0) {
+      const lastIdx = searchMatches.length - 1;
+      setSearchHitIndex(lastIdx);
+      jumpToMessage(searchMatches[lastIdx]);
+    } else {
+      setSearchHitIndex(0);
+    }
+  }, [searchMatches, jumpToMessage]);
+
+  // Synchronous layout scroll-to-bottom on chat change, history load completion, and message append
+  useLayoutEffect(() => {
+    if (!activeChat?.id) return;
+    if (isAtBottomRef.current || Date.now() < forceBottomUntilRef.current) {
+      snapToBottom(false);
+      const raf = requestAnimationFrame(() => {
+        if (isAtBottomRef.current || Date.now() < forceBottomUntilRef.current) {
+          snapToBottom(false);
+        }
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [activeChat?.id, loadingChat, messages.length, snapToBottom]);
+
+  // Keep pinned to bottom when async media thumbnails / images expand message height
+  useEffect(() => {
+    const col = messagesColRef.current;
+    if (!col || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (isAtBottomRef.current || Date.now() < forceBottomUntilRef.current) {
+        snapToBottom(false);
+      }
+    });
+    ro.observe(col);
+    return () => ro.disconnect();
+  }, [activeChat?.id, snapToBottom]);
 
   const selectChat = async (id: string) => {
     setActiveId(id);
@@ -299,6 +419,7 @@ export function App() {
     setEditingMsg(null);
     setShowEmojis(false);
     setIsRecording(false);
+    lockBottomWindow(2000);
     setDialogs((prev) => prev.map((x) => (x.id === id ? { ...x, unread: 0 } : x)));
     if (session?.mode === 'user') {
       setLoadingChat(true);
@@ -309,6 +430,11 @@ export function App() {
         showToast(String(e));
       } finally {
         setLoadingChat(false);
+        setTimeout(() => {
+          if (isAtBottomRef.current || Date.now() < forceBottomUntilRef.current) {
+            snapToBottom(false);
+          }
+        }, 20);
       }
     }
     setTimeout(() => composerRef.current?.focus(), 60);
@@ -372,29 +498,67 @@ export function App() {
       return;
     }
 
+    const targetChatId = activeChat.id;
+    const tempId = `tmp-${Date.now()}`;
+    const replySnippet = replyToMsg ? `${replyToMsg.sender}: ${replyToMsg.text.slice(0, 56) || 'رسانه'}` : null;
+    const nowTime = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+
+    const optimisticMsg: ChatMessage = {
+      id: tempId,
+      sender: 'شما',
+      text: trimmed,
+      time: nowTime,
+      outgoing: true,
+      status: 'sending',
+      reply_to: replySnippet,
+      reactions: [],
+      is_voice: false,
+      voice_duration: null,
+      media: null,
+    };
+
     setCurrentDraft('');
     if (composerRef.current) composerRef.current.style.height = 'auto';
     setShowEmojis(false);
-    const replySnippet = replyToMsg ? `${replyToMsg.sender}: ${replyToMsg.text.slice(0, 56) || 'رسانه'}` : null;
     setReplyToMsg(null);
+    setNewMsgIds((prev) => ({ ...prev, [tempId]: true }));
+    lockBottomWindow(1200);
+    if (session?.prefs.sound_enabled) playSubtlePop();
+
+    setDialogs((prev) =>
+      prev.map((d) =>
+        d.id === targetChatId
+          ? { ...d, last_message: trimmed, last_time: nowTime, messages: [...d.messages, optimisticMsg] }
+          : d
+      )
+    );
 
     try {
       const msg = await invoke<ChatMessage>('send_chat_message', {
-        chatId: activeChat.id,
+        chatId: targetChatId,
         text: trimmed,
         replyTo: replySnippet,
       });
-      if (session?.prefs.sound_enabled) playSubtlePop();
       setDialogs((prev) =>
         prev.map((d) =>
-          d.id === activeChat.id
-            ? { ...d, last_message: msg.text, last_time: msg.time, messages: [...d.messages, msg] }
+          d.id === targetChatId
+            ? {
+                ...d,
+                last_message: msg.text,
+                last_time: msg.time,
+                messages: d.messages.map((m) => (m.id === tempId ? msg : m)),
+              }
             : d
         )
       );
-      const p = await invoke<PrivacySnapshot>('get_privacy_snapshot');
-      setPrivacy(p);
+      setPrivacy(await invoke<PrivacySnapshot>('get_privacy_snapshot'));
     } catch (err) {
+      setDialogs((prev) =>
+        prev.map((d) =>
+          d.id === targetChatId ? { ...d, messages: d.messages.filter((m) => m.id !== tempId) } : d
+        )
+      );
+      setDrafts((prev) => ({ ...prev, [targetChatId]: trimmed }));
       showToast(String(err));
     }
   };
@@ -404,6 +568,7 @@ export function App() {
     const dur = Math.max(1, recordSecs);
     setIsRecording(false);
     const label = `🎤 پیام صوتی (${Math.floor(dur / 60)}:${String(dur % 60).padStart(2, '0')})`;
+    lockBottomWindow(1200);
     try {
       const msg = await invoke<ChatMessage>('send_chat_message', {
         chatId: activeChat.id,
@@ -411,6 +576,7 @@ export function App() {
         replyTo: null,
       });
       if (session?.prefs.sound_enabled) playSubtlePop();
+      setNewMsgIds((prev) => ({ ...prev, [msg.id]: true }));
       setDialogs((prev) =>
         prev.map((d) =>
           d.id === activeChat.id
@@ -436,32 +602,34 @@ export function App() {
     }
   };
 
-  const handleFileChosen = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || !activeChat) return;
+  const uploadLocalFile = (file: File) => {
+    if (!activeChat) return;
     if (file.size > 15 * 1024 * 1024) {
       showToast('حداکثر حجم ارسال سریع ۱۵ مگابایت است');
       return;
     }
+    const targetChatId = activeChat.id;
+    const caption = draft.trim();
     const reader = new FileReader();
     reader.onload = async () => {
       const result = String(reader.result || '');
       const base64Data = result.includes(',') ? result.split(',')[1] : result;
       try {
         showToast(`در حال ارسال ${file.name}...`);
+        lockBottomWindow(1500);
         const msg = await invoke<ChatMessage>('send_bale_file', {
-          chatId: activeChat.id,
+          chatId: targetChatId,
           fileName: file.name,
           mimeType: file.type || 'application/octet-stream',
           base64Data,
-          caption: draft.trim(),
+          caption,
         });
         setCurrentDraft('');
+        setNewMsgIds((prev) => ({ ...prev, [msg.id]: true }));
         if (session?.prefs.sound_enabled) playSubtlePop();
         setDialogs((prev) =>
           prev.map((d) =>
-            d.id === activeChat.id
+            d.id === targetChatId
               ? { ...d, last_message: `📎 ${file.name}`, last_time: msg.time, messages: [...d.messages, msg] }
               : d
           )
@@ -471,6 +639,12 @@ export function App() {
       }
     };
     reader.readAsDataURL(file);
+  };
+
+  const handleFileChosen = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) uploadLocalFile(file);
   };
 
   const handleReaction = async (messageId: string, emoji: string) => {
@@ -523,15 +697,13 @@ export function App() {
       const msgs = await invoke<ChatMessage[]>('get_chat_history', { chatId: activeChat.id });
       setDialogs((prev) => prev.map((x) => (x.id === activeChat.id ? { ...x, messages: msgs } : x)));
     }
-    const p = await invoke<PrivacySnapshot>('get_privacy_snapshot');
-    setPrivacy(p);
+    setPrivacy(await invoke<PrivacySnapshot>('get_privacy_snapshot'));
     showToast('گفتگوها همگام‌سازی شدند');
   };
 
   const handleLogout = async () => {
     await invoke('wipe_local_data');
-    const s = await invoke<StoredSession>('get_session_info');
-    setSession(s);
+    setSession(await invoke<StoredSession>('get_session_info'));
     setDialogs([]);
     setShowPrivacy(false);
     setShowSettings(false);
@@ -543,21 +715,16 @@ export function App() {
   }
 
   const wallpaperClass = `wallpaper-${session.prefs.wallpaper || 'clean'}`;
+  const showInitialSkeleton = loadingChat && messages.length === 0;
 
   return (
     <div
       className={`tg-shell ${session.prefs.compact_mode ? 'compact' : ''}`}
       onClick={() => setContextMenu(null)}
     >
-      {/* Left / Start Chat List Column (Telegram Desktop style) */}
       <aside className="tg-sidebar">
         <div className="tg-sidebar-head">
-          <button
-            className="icon-btn"
-            onClick={() => setShowNavDrawer(true)}
-            title="منو"
-            aria-label="منو"
-          >
+          <button className="icon-btn" onClick={() => setShowNavDrawer(true)} title="منو" aria-label="منو">
             <Menu size={20} />
           </button>
 
@@ -576,11 +743,7 @@ export function App() {
             )}
           </div>
 
-          <button
-            className="shield-chip"
-            onClick={() => setShowPrivacy(true)}
-            title="سپر حریم خصوصی"
-          >
+          <button className="shield-chip" onClick={() => setShowPrivacy(true)} title="سپر حریم خصوصی">
             <ShieldCheck size={14} />
             <span>{privacy?.blocked_count ?? 0}</span>
           </button>
@@ -592,9 +755,6 @@ export function App() {
             return (
               <button
                 key={f.id}
-                ref={(el) => {
-                  folderRefs.current[f.id] = el;
-                }}
                 className={`tg-folder-tab ${folder === f.id ? 'active' : ''}`}
                 onClick={() => setFolder(f.id)}
               >
@@ -639,7 +799,12 @@ export function App() {
                       {isMuted && <BellOff size={12} className="tg-muted-icon" />}
                     </span>
                     <span className="tg-dialog-time-wrap">
-                      {lastMsg?.outgoing && <CheckCheck size={13} className="tg-row-tick" />}
+                      {lastMsg?.outgoing &&
+                        (lastMsg.status === 'sending' ? (
+                          <Check size={13} className="tg-row-tick" />
+                        ) : (
+                          <CheckCheck size={13} className="tg-row-tick" />
+                        ))}
                       <span className="tg-dialog-time">{d.last_time}</span>
                     </span>
                   </div>
@@ -669,8 +834,31 @@ export function App() {
         </div>
       </aside>
 
-      {/* Main Telegram Chat Stage */}
-      <main className={`tg-stage ${wallpaperClass}`}>
+      <main
+        className={`tg-stage ${wallpaperClass}`}
+        onDragOver={(e) => {
+          if (activeChat && e.dataTransfer.types.includes('Files')) {
+            e.preventDefault();
+            setIsDragOver(true);
+          }
+        }}
+        onDragLeave={() => setIsDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDragOver(false);
+          const f = e.dataTransfer.files?.[0];
+          if (f && activeChat) uploadLocalFile(f);
+        }}
+      >
+        {isDragOver && (
+          <div className="tg-drop-overlay">
+            <div className="tg-drop-card">
+              <UploadCloud size={34} color="var(--tg-accent)" />
+              <span>فایل را اینجا رها کنید تا ارسال شود</span>
+            </div>
+          </div>
+        )}
+
         {activeChat ? (
           <>
             <header className="tg-chat-header">
@@ -711,7 +899,7 @@ export function App() {
                   <Search size={18} />
                 </button>
                 <button className="icon-btn" onClick={() => void handleRefresh()} title="همگام‌سازی پیام‌ها">
-                  <RefreshCw size={17} />
+                  <RefreshCw size={17} className={loadingChat ? 'spin' : ''} />
                 </button>
                 <button
                   className={`icon-btn ${showInfoPanel ? 'is-on' : ''}`}
@@ -723,7 +911,6 @@ export function App() {
               </div>
             </header>
 
-            {/* Telegram Pinned Message Banner */}
             {pinnedMessage && (
               <div className="tg-pinned-bar" onClick={() => jumpToMessage(pinnedMessage.id)}>
                 <div className="tg-pinned-stripe" />
@@ -747,7 +934,6 @@ export function App() {
               </div>
             )}
 
-            {/* In-chat Search Bar */}
             {chatSearchOpen && (
               <div className="tg-inchat-search">
                 <Search size={15} color="var(--text-muted)" />
@@ -755,12 +941,48 @@ export function App() {
                   placeholder="جستجو در پیام‌های این گفتگو..."
                   value={chatSearchQuery}
                   onChange={(e) => setChatSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && searchMatches.length > 0) {
+                      e.preventDefault();
+                      const nextIdx = (searchHitIndex - 1 + searchMatches.length) % searchMatches.length;
+                      setSearchHitIndex(nextIdx);
+                      jumpToMessage(searchMatches[nextIdx]);
+                    }
+                  }}
                   autoFocus
                 />
                 {chatSearchQuery && (
-                  <span style={{ fontSize: '0.73rem', color: 'var(--text-muted)' }}>
-                    {visibleMessages.length} مورد
+                  <span style={{ fontSize: '0.74rem', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                    {searchMatches.length > 0 ? `${searchHitIndex + 1} از ${searchMatches.length}` : '۰ مورد'}
                   </span>
+                )}
+                {searchMatches.length > 1 && (
+                  <>
+                    <button
+                      className="icon-btn"
+                      style={{ width: 28, height: 28 }}
+                      onClick={() => {
+                        const nextIdx = (searchHitIndex - 1 + searchMatches.length) % searchMatches.length;
+                        setSearchHitIndex(nextIdx);
+                        jumpToMessage(searchMatches[nextIdx]);
+                      }}
+                      title="مورد قبلی"
+                    >
+                      <ChevronUp size={15} />
+                    </button>
+                    <button
+                      className="icon-btn"
+                      style={{ width: 28, height: 28 }}
+                      onClick={() => {
+                        const nextIdx = (searchHitIndex + 1) % searchMatches.length;
+                        setSearchHitIndex(nextIdx);
+                        jumpToMessage(searchMatches[nextIdx]);
+                      }}
+                      title="مورد بعدی"
+                    >
+                      <ChevronDown size={15} />
+                    </button>
+                  </>
                 )}
                 <button
                   className="icon-btn"
@@ -777,206 +999,220 @@ export function App() {
 
             {/* Message History Canvas */}
             <div
+              ref={scrollBoxRef}
               className="tg-messages-scroll"
               onScroll={(e) => {
                 const el = e.currentTarget;
-                setShowScrollBottom(el.scrollHeight - el.scrollTop - el.clientHeight > 200);
+                const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                const atBottom = distFromBottom < 48;
+                isAtBottomRef.current = atBottom;
+                setShowScrollBottom(distFromBottom > 180);
+                if (atBottom) setUnreadWhileUp(0);
               }}
             >
-              <div className="tg-messages-col">
-                <div className="tg-date-pill">امروز</div>
+              <div ref={messagesColRef} className="tg-messages-col">
+                <div className="tg-messages-spacer" />
 
-                {loadingChat ? (
+                {showInitialSkeleton ? (
                   <div className="skeleton-stack">
                     <div className="skeleton-bubble" style={{ width: '48%' }} />
                     <div className="skeleton-bubble out" style={{ width: '38%' }} />
                     <div className="skeleton-bubble" style={{ width: '60%' }} />
                   </div>
                 ) : (
-                  visibleMessages.map((m, idx) => {
-                    const prev = idx > 0 ? visibleMessages[idx - 1] : null;
-                    const next = idx < visibleMessages.length - 1 ? visibleMessages[idx + 1] : null;
-                    const isFirstInGroup = !prev || prev.outgoing !== m.outgoing || prev.sender !== m.sender;
-                    const isLastInGroup = !next || next.outgoing !== m.outgoing || next.sender !== m.sender;
-                    const isForwarded = m.text.startsWith('↪ هدایت‌شده از ');
-                    const [fwdHead, ...fwdBody] = isForwarded ? m.text.split('\n') : ['', m.text];
-                    const displayBody = isForwarded ? fwdBody.join('\n') : m.text;
-                    const isPlaying = playingVoiceId === m.id;
-                    const isPinnedThis = pinnedMessage?.id === m.id;
+                  <>
+                    {messages.length > 0 && <div className="tg-date-pill">تاریخچه گفتگو</div>}
+                    {messages.map((m, idx) => {
+                      const prev = idx > 0 ? messages[idx - 1] : null;
+                      const next = idx < messages.length - 1 ? messages[idx + 1] : null;
+                      const isFirstInGroup = !prev || prev.outgoing !== m.outgoing || prev.sender !== m.sender;
+                      const isLastInGroup = !next || next.outgoing !== m.outgoing || next.sender !== m.sender;
+                      const isForwarded = m.text.startsWith('↪ هدایت‌شده از ');
+                      const [fwdHead, ...fwdBody] = isForwarded ? m.text.split('\n') : ['', m.text];
+                      const displayBody = isForwarded ? fwdBody.join('\n') : m.text;
+                      const isPlaying = playingVoiceId === m.id;
+                      const isPinnedThis = pinnedMessage?.id === m.id;
+                      const isNewMsg = Boolean(newMsgIds[m.id]);
 
-                    return (
-                      <div
-                        id={`msg-${m.id}`}
-                        key={m.id}
-                        className={`tg-msg-row ${m.outgoing ? 'outgoing' : 'incoming'} ${
-                          isFirstInGroup ? 'group-start' : 'group-mid'
-                        } ${isLastInGroup ? 'group-end' : ''} ${flashedMsgId === m.id ? 'tg-flash' : ''}`}
-                        onDoubleClick={() => {
-                          setEditingMsg(null);
-                          setReplyToMsg(m);
-                          composerRef.current?.focus();
-                        }}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          setContextMenu({
-                            kind: 'message',
-                            x: e.clientX,
-                            y: e.clientY,
-                            message: m,
-                            isPinned: isPinnedThis,
-                          });
-                        }}
-                      >
-                        <div className={`tg-bubble ${isLastInGroup ? 'with-tail' : ''}`}>
-                          {!m.outgoing && isFirstInGroup && activeChat.category !== 'private' && (
-                            <div className="tg-msg-sender">{m.sender}</div>
-                          )}
+                      return (
+                        <div
+                          id={`msg-${m.id}`}
+                          key={m.id}
+                          className={`tg-msg-row ${m.outgoing ? 'outgoing' : 'incoming'} ${
+                            isFirstInGroup ? 'group-start' : 'group-mid'
+                          } ${isLastInGroup ? 'group-end' : ''} ${isNewMsg ? 'is-new' : ''} ${
+                            flashedMsgId === m.id ? 'tg-flash' : ''
+                          }`}
+                          onDoubleClick={() => {
+                            setEditingMsg(null);
+                            setReplyToMsg(m);
+                            composerRef.current?.focus();
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setContextMenu({
+                              kind: 'message',
+                              x: e.clientX,
+                              y: e.clientY,
+                              message: m,
+                              isPinned: isPinnedThis,
+                            });
+                          }}
+                        >
+                          <div className={`tg-bubble ${isLastInGroup ? 'with-tail' : ''}`}>
+                            {!m.outgoing && isFirstInGroup && activeChat.category !== 'private' && (
+                              <div className="tg-msg-sender">{m.sender}</div>
+                            )}
 
-                          {isForwarded && <div className="tg-fwd-header">{fwdHead}</div>}
+                            {isForwarded && <div className="tg-fwd-header">{fwdHead}</div>}
 
-                          {m.reply_to && (
-                            <div
-                              className="tg-reply-quote"
-                              onClick={() => {
-                                const match = visibleMessages.find(
-                                  (cand) => cand.id !== m.id && cand.text && m.reply_to?.includes(cand.text.slice(0, 18))
-                                );
-                                if (match) jumpToMessage(match.id);
-                              }}
-                            >
-                              {m.reply_to}
-                            </div>
-                          )}
-
-                          {m.media && (
-                            <MediaBubble
-                              media={m.media}
-                              autoLoad={session.prefs.auto_load_media}
-                              onOpenLightbox={(src, name) => setLightbox({ src, name })}
-                              onToast={showToast}
-                            />
-                          )}
-
-                          {m.is_voice && !m.media && (
-                            <div className={`voice-bar ${isPlaying ? 'playing' : ''}`}>
-                              <button
-                                type="button"
-                                className="voice-play-btn"
+                            {m.reply_to && (
+                              <div
+                                className="tg-reply-quote"
                                 onClick={() => {
-                                  if (isPlaying) {
-                                    setPlayingVoiceId(null);
-                                  } else {
-                                    setPlayingVoiceId(m.id);
-                                    setTimeout(() => setPlayingVoiceId((cur) => (cur === m.id ? null : cur)), 3800);
-                                  }
+                                  const match = messages.find(
+                                    (cand) => cand.id !== m.id && cand.text && m.reply_to?.includes(cand.text.slice(0, 18))
+                                  );
+                                  if (match) jumpToMessage(match.id);
                                 }}
                               >
-                                {isPlaying ? <Pause size={14} fill="#fff" /> : <Play size={14} fill="#fff" />}
-                              </button>
-                              <div className="voice-waves">
-                                {[9, 17, 11, 21, 15, 10, 19, 23, 14, 18, 11, 16, 12, 19].map((h, i) => (
-                                  <span key={i} className={isPlaying ? 'wave-active' : ''} style={{ height: h }} />
-                                ))}
-                              </div>
-                              <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
-                                {m.voice_duration || '0:15'}
-                              </span>
-                            </div>
-                          )}
-
-                          {displayBody && <div className="tg-msg-text">{displayBody}</div>}
-
-                          <div className="tg-msg-meta">
-                            {m.reactions.length > 0 && (
-                              <div className="tg-reactions-row">
-                                {m.reactions.map((r) => (
-                                  <button
-                                    key={r.emoji}
-                                    className={`tg-reaction-pill ${r.me ? 'me' : ''}`}
-                                    onClick={() => void handleReaction(m.id, r.emoji)}
-                                  >
-                                    <span>{r.emoji}</span>
-                                    <span>{r.count}</span>
-                                  </button>
-                                ))}
+                                {m.reply_to}
                               </div>
                             )}
 
-                            <span className="tg-msg-time">
-                              {editedIds[m.id] && <span className="tg-edited-tag">ویرایش‌شده</span>}
-                              <span>{m.time}</span>
-                              {m.outgoing && (
-                                <CheckCheck size={14} className="tg-status-tick" />
+                            {m.media && (
+                              <MediaBubble
+                                media={m.media}
+                                autoLoad={session.prefs.auto_load_media}
+                                onOpenLightbox={(src, name) => setLightbox({ src, name })}
+                                onToast={showToast}
+                              />
+                            )}
+
+                            {m.is_voice && !m.media && (
+                              <div className={`voice-bar ${isPlaying ? 'playing' : ''}`}>
+                                <button
+                                  type="button"
+                                  className="voice-play-btn"
+                                  onClick={() => {
+                                    if (isPlaying) {
+                                      setPlayingVoiceId(null);
+                                    } else {
+                                      setPlayingVoiceId(m.id);
+                                      setTimeout(() => setPlayingVoiceId((cur) => (cur === m.id ? null : cur)), 3800);
+                                    }
+                                  }}
+                                >
+                                  {isPlaying ? <Pause size={14} fill="#fff" /> : <Play size={14} fill="#fff" />}
+                                </button>
+                                <div className="voice-waves">
+                                  {[9, 17, 11, 21, 15, 10, 19, 23, 14, 18, 11, 16, 12, 19].map((h, i) => (
+                                    <span key={i} className={isPlaying ? 'wave-active' : ''} style={{ height: h }} />
+                                  ))}
+                                </div>
+                                <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                                  {m.voice_duration || '0:15'}
+                                </span>
+                              </div>
+                            )}
+
+                            {displayBody && (
+                              <div className="tg-msg-text">{renderRichMessageText(displayBody, chatSearchQuery)}</div>
+                            )}
+
+                            <div className="tg-msg-meta">
+                              {m.reactions.length > 0 && (
+                                <div className="tg-reactions-row">
+                                  {m.reactions.map((r) => (
+                                    <button
+                                      key={r.emoji}
+                                      className={`tg-reaction-pill ${r.me ? 'me' : ''}`}
+                                      onClick={() => void handleReaction(m.id, r.emoji)}
+                                    >
+                                      <span>{r.emoji}</span>
+                                      <span>{r.count}</span>
+                                    </button>
+                                  ))}
+                                </div>
                               )}
-                            </span>
+
+                              <span className="tg-msg-time">
+                                {editedIds[m.id] && <span className="tg-edited-tag">ویرایش‌شده</span>}
+                                <span>{m.time}</span>
+                                {m.outgoing &&
+                                  (m.status === 'sending' ? (
+                                    <Check size={14} className="tg-status-pending" />
+                                  ) : (
+                                    <CheckCheck size={14} className="tg-status-tick" />
+                                  ))}
+                              </span>
+                            </div>
+
+                            {isLastInGroup && (
+                              <svg className="tg-bubble-tail" viewBox="0 0 11 20" width="11" height="20" aria-hidden="true">
+                                <path d="M0 0C0 10.5 4.2 16.5 11 20H0V0Z" fill="currentColor" />
+                              </svg>
+                            )}
                           </div>
 
-                          {/* Telegram Curved Bubble Tail SVG */}
-                          {isLastInGroup && (
-                            <svg className="tg-bubble-tail" viewBox="0 0 11 20" width="11" height="20" aria-hidden="true">
-                              <path d="M0 0C0 10.5 4.2 16.5 11 20H0V0Z" fill="currentColor" />
-                            </svg>
-                          )}
+                          <div className="tg-hover-tools">
+                            <button
+                              className="tg-hover-btn"
+                              onClick={() => {
+                                setEditingMsg(null);
+                                setReplyToMsg(m);
+                                composerRef.current?.focus();
+                              }}
+                              title="پاسخ"
+                            >
+                              <Reply size={13} />
+                            </button>
+                            <button className="tg-hover-btn" onClick={() => setForwardMsg(m)} title="هدایت">
+                              <Forward size={13} />
+                            </button>
+                            <button
+                              className="tg-hover-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const r = e.currentTarget.getBoundingClientRect();
+                                setContextMenu({
+                                  kind: 'message',
+                                  x: r.left,
+                                  y: r.bottom + 4,
+                                  message: m,
+                                  isPinned: isPinnedThis,
+                                });
+                              }}
+                              title="گزینه‌های بیشتر"
+                            >
+                              <MoreVertical size={13} />
+                            </button>
+                          </div>
                         </div>
-
-                        {/* Subtle Hover Quick Actions */}
-                        <div className="tg-hover-tools">
-                          <button
-                            className="tg-hover-btn"
-                            onClick={() => {
-                              setEditingMsg(null);
-                              setReplyToMsg(m);
-                              composerRef.current?.focus();
-                            }}
-                            title="پاسخ"
-                          >
-                            <Reply size={13} />
-                          </button>
-                          <button
-                            className="tg-hover-btn"
-                            onClick={() => setForwardMsg(m)}
-                            title="هدایت"
-                          >
-                            <Forward size={13} />
-                          </button>
-                          <button
-                            className="tg-hover-btn"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const r = e.currentTarget.getBoundingClientRect();
-                              setContextMenu({
-                                kind: 'message',
-                                x: r.left,
-                                y: r.bottom + 4,
-                                message: m,
-                                isPinned: isPinnedThis,
-                              });
-                            }}
-                            title="گزینه‌های بیشتر"
-                          >
-                            <MoreVertical size={13} />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })
+                      );
+                    })}
+                  </>
                 )}
-                <div ref={messagesEndRef} />
               </div>
             </div>
 
             {showScrollBottom && (
               <button
                 className="tg-scroll-bottom"
-                onClick={() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })}
+                onClick={() => {
+                  isAtBottomRef.current = true;
+                  setShowScrollBottom(false);
+                  setUnreadWhileUp(0);
+                  snapToBottom(true);
+                }}
                 title="پرش به آخرین پیام"
               >
                 <ArrowDown size={19} />
+                {unreadWhileUp > 0 && <span className="tg-scroll-badge">{unreadWhileUp}</span>}
               </button>
             )}
 
-            {/* Telegram Floating Bottom Composer */}
             <div className="tg-composer-dock">
               <div className="tg-composer-shell">
                 {showEmojis && (
@@ -1062,12 +1298,7 @@ export function App() {
                 ) : (
                   <div className="tg-composer-row">
                     <input type="file" ref={fileInputRef} style={{ display: 'none' }} onChange={handleFileChosen} />
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      onClick={() => setShowEmojis((v) => !v)}
-                      title="شکلک‌ها"
-                    >
+                    <button type="button" className="icon-btn" onClick={() => setShowEmojis((v) => !v)} title="شکلک‌ها">
                       <Smile size={20} />
                     </button>
 
@@ -1134,7 +1365,6 @@ export function App() {
         )}
       </main>
 
-      {/* Telegram Right Collapsible Info Column */}
       {activeChat && (
         <ChatInfoPanel
           chat={activeChat}
@@ -1153,7 +1383,6 @@ export function App() {
         />
       )}
 
-      {/* Telegram Navigation Drawer (Hamburger Menu) */}
       <NavDrawer
         open={showNavDrawer}
         session={session}
@@ -1172,7 +1401,6 @@ export function App() {
         onLogout={() => void handleLogout()}
       />
 
-      {/* Telegram Floating Context Menu */}
       <ContextMenu
         menu={contextMenu}
         quickReactions={QUICK_REACTIONS}
@@ -1271,7 +1499,6 @@ export function App() {
         </div>
       )}
 
-      {isRecording && <Square size={0} style={{ display: 'none' }} />}
       {toast && <div className="toast-banner">{toast}</div>}
     </div>
   );
