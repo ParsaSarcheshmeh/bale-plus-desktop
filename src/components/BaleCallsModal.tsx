@@ -1,18 +1,20 @@
-import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { isBrowserSupported } from 'livekit-client';
 import {
+  CheckCircle2,
   Copy,
   ExternalLink,
   Link2,
   Phone,
   PhoneCall,
-  PlusCircle,
+  Plus,
   RefreshCw,
-  Users,
+  ShieldAlert,
   Video,
   X,
 } from 'lucide-react';
-import type { CallLogSummary, CallSessionPayload, ChatDialog } from '../types';
+import { useEffect, useState } from 'react';
+import { CallLogSummary, CallSessionPayload, ChatDialog } from '../types';
 
 interface Props {
   activeChat: ChatDialog | null;
@@ -22,13 +24,6 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
-function formatDuration(secs: number): string {
-  if (!secs || secs <= 0) return '—';
-  const m = Math.floor(secs / 60);
-  const s = secs % 60;
-  return `${m}:${String(s).padStart(2, '0')}`;
-}
-
 export function BaleCallsModal({
   activeChat,
   onClose,
@@ -36,88 +31,107 @@ export function BaleCallsModal({
   onStartChatCall,
   onToast,
 }: Props) {
+  const [linkInput, setLinkInput] = useState('');
+  const [createdLink, setCreatedLink] = useState<string | null>(null);
   const [ongoing, setOngoing] = useState<CallSessionPayload[]>([]);
   const [logs, setLogs] = useState<CallLogSummary[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [creatingLink, setCreatingLink] = useState(false);
-  const [generated, setGenerated] = useState<CallSessionPayload | null>(null);
-  const [joinInput, setJoinInput] = useState('');
+  const [busy, setBusy] = useState(false);
 
-  const loadData = async () => {
-    setLoading(true);
+  const webRtcReady = typeof RTCPeerConnection !== 'undefined' && isBrowserSupported();
+
+  const refresh = async () => {
+    setBusy(true);
     try {
-      const [og, cl] = await Promise.all([
+      const [act, hist] = await Promise.all([
         invoke<CallSessionPayload[]>('get_bale_ongoing_calls').catch(() => []),
         invoke<CallLogSummary[]>('get_bale_call_logs').catch(() => []),
       ]);
-      setOngoing(og);
-      setLogs(cl);
+      setOngoing(act);
+      setLogs(hist);
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   };
 
   useEffect(() => {
-    void loadData();
+    void refresh();
   }, []);
 
-  const handleOpenMeetWindow = async (url: string) => {
-    try {
-      await invoke('open_bale_meet_window', { meetUrl: url || 'https://meet.bale.ai' });
-      onToast('پنجره امن meet.bale.ai باز شد');
-    } catch (err) {
-      onToast(String(err));
-    }
-  };
-
-  const handleGenerateLink = async () => {
-    setCreatingLink(true);
+  const handleGenerateMeetLink = async () => {
+    setBusy(true);
     try {
       const res = await invoke<CallSessionPayload>('generate_bale_meet_link', { callId: null });
-      setGenerated(res);
-      onToast('لینک جلسه meet.bale.ai ساخته شد');
+      const finalLink = res.link || (res.room ? `https://meet.bale.ai/${res.room}` : 'https://meet.bale.ai');
+      setCreatedLink(finalLink);
+      try {
+        await navigator.clipboard.writeText(finalLink);
+        onToast('لینک جلسه Bale Meet ساخته و کپی شد');
+      } catch {
+        onToast('لینک جلسه Bale Meet ساخته شد');
+      }
+      if (res.token && res.url) {
+        onJoinCallSession({
+          ...res,
+          link: finalLink,
+          video: true,
+          is_group: true,
+          title: res.title || 'جلسه بومی Bale Meet',
+        });
+        onClose();
+      }
     } catch (err) {
       onToast(String(err));
     } finally {
-      setCreatingLink(false);
+      setBusy(false);
     }
   };
 
-  const handleJoinByInput = async (e: React.FormEvent) => {
+  const handleJoinLink = async (e: React.FormEvent) => {
     e.preventDefault();
-    const raw = joinInput.trim();
+    const raw = linkInput.trim();
     if (!raw) return;
+    setBusy(true);
     try {
-      const res = await invoke<CallSessionPayload>('join_bale_meet_link', { linkOrSlug: raw });
-      if (res.url && res.token) {
-        onJoinCallSession(res);
+      const session = await invoke<CallSessionPayload>('join_bale_meet_link', {
+        linkOrSlug: raw,
+      });
+      if (session.token && session.url) {
+        onJoinCallSession({
+          ...session,
+          video: true,
+          is_group: true,
+          link: session.link || raw,
+        });
         onClose();
       } else {
-        await handleOpenMeetWindow(res.link || raw);
+        await invoke('open_bale_meet_window', { meetUrl: session.link || raw });
+        onToast('جلسه در پنجره بومی meet.bale.ai باز شد');
       }
-    } catch {
-      await handleOpenMeetWindow(raw.startsWith('http') ? raw : `https://meet.bale.ai/${raw}`);
+    } catch (err) {
+      onToast(String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="call-hub-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="call-hub-head">
+      <div className="modal-card modal-wide" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <div className="call-hub-icon">
-              <Video size={18} />
-            </div>
-            <div>
-              <div style={{ fontWeight: 800, fontSize: '0.98rem' }}>تماس‌ها و ملاقات بله (meet.bale.ai)</div>
-              <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
-                تماس مستقیم صوتی/تصویری و اتاق‌های ویدیویی امن
-              </div>
-            </div>
+            <PhoneCall size={20} color="var(--bale-primary)" />
+            <h3 style={{ margin: 0 }}>تماس‌ها و ملاقات بله (Bale Meet)</h3>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <button className="icon-btn" onClick={() => void loadData()} title="به‌روزرسانی">
-              <RefreshCw size={16} className={loading ? 'spin' : ''} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span
+              className={`call-webrtc-badge ${webRtcReady ? 'ok' : 'warn'}`}
+              title="وضعیت موتور LiveKit WebRTC درون‌برنامه‌ای"
+            >
+              {webRtcReady ? <CheckCircle2 size={13} /> : <ShieldAlert size={13} />}
+              {webRtcReady ? 'WebRTC و LiveKit آماده' : 'WebRTC محدود'}
+            </span>
+            <button className="icon-btn" onClick={() => void refresh()} title="بروزرسانی">
+              <RefreshCw size={17} className={busy ? 'spin-icon' : ''} />
             </button>
             <button className="icon-btn" onClick={onClose}>
               <X size={18} />
@@ -125,148 +139,112 @@ export function BaleCallsModal({
           </div>
         </div>
 
-        <div className="call-hub-body">
+        <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div className="call-meet-hero">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
               <div>
-                <div style={{ fontWeight: 800, fontSize: '0.9rem' }}>اتاق جلسات بله (Bale Meet)</div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: 2 }}>
-                  ساخت لینک مستقیم `meet.bale.ai` یا ورود به جلسه ویدیویی با رمزنگاری
+                <div style={{ fontWeight: 700, fontSize: '0.96rem' }}>ملاقات تصویری بومی (meet.bale.ai)</div>
+                <div style={{ fontSize: '0.78rem', opacity: 0.78, marginTop: 2 }}>
+                  اتصال مستقیم به اتاق‌های LiveKit درون برنامه با پشتیبانی WebRTC، اشتراک صفحه و تغییر میکروفون
                 </div>
               </div>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
                 <button
-                  className="wp-seed-btn"
-                  disabled={creatingLink}
-                  onClick={() => void handleGenerateLink()}
+                  className="btn-primary-pill"
+                  disabled={busy}
+                  onClick={() => void handleGenerateMeetLink()}
                 >
-                  <PlusCircle size={15} />
-                  <span>{creatingLink ? 'در حال ساخت...' : 'ساخت لینک جلسه'}</span>
+                  <Plus size={15} /> ساخت و ورود بومی
                 </button>
                 <button
-                  className="wp-seed-btn"
-                  onClick={() => void handleOpenMeetWindow('https://meet.bale.ai')}
+                  className="btn-secondary-pill"
+                  onClick={() =>
+                    void invoke('open_bale_meet_window', {
+                      meetUrl: createdLink || linkInput || 'https://meet.bale.ai',
+                    }).catch((e) => onToast(String(e)))
+                  }
                 >
-                  <ExternalLink size={15} />
-                  <span>باز کردن meet.bale.ai</span>
+                  <ExternalLink size={15} /> پنجره meet.bale.ai
                 </button>
               </div>
             </div>
 
-            {generated && (
-              <div className="call-generated-box">
-                <div dir="ltr" style={{ fontSize: '0.8rem', fontWeight: 700, overflowWrap: 'anywhere' }}>
-                  {generated.link}
-                </div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <button
-                    className="call-mini-btn"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(generated.link);
-                      onToast('لینک meet.bale.ai کپی شد');
-                    }}
-                  >
-                    <Copy size={13} />
-                    <span>کپی</span>
-                  </button>
-                  {generated.url && generated.token && (
-                    <button
-                      className="call-mini-btn primary"
-                      onClick={() => {
-                        onJoinCallSession(generated);
-                        onClose();
-                      }}
-                    >
-                      <Video size={13} />
-                      <span>ورود درون‌برنامه‌ای</span>
-                    </button>
-                  )}
-                  <button
-                    className="call-mini-btn"
-                    onClick={() => void handleOpenMeetWindow(generated.link)}
-                  >
-                    <ExternalLink size={13} />
-                    <span>پنجره Meet</span>
-                  </button>
-                </div>
+            {createdLink && (
+              <div className="meet-link-pill">
+                <span style={{ direction: 'ltr', overflow: 'hidden', textOverflow: 'ellipsis' }}>{createdLink}</span>
+                <button
+                  className="icon-btn"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(createdLink);
+                    onToast('کپی شد');
+                  }}
+                >
+                  <Copy size={14} />
+                </button>
               </div>
             )}
 
-            <form onSubmit={(e) => void handleJoinByInput(e)} className="call-join-form">
-              <Link2 size={15} color="var(--text-muted)" />
+            <form onSubmit={(e) => void handleJoinLink(e)} style={{ display: 'flex', gap: 8, marginTop: 8 }}>
               <input
-                type="text"
+                className="modal-input"
                 dir="ltr"
-                value={joinInput}
-                onChange={(e) => setJoinInput(e.target.value)}
-                placeholder="https://meet.bale.ai/... یا کد جلسه"
+                value={linkInput}
+                onChange={(e) => setLinkInput(e.target.value)}
+                placeholder="https://meet.bale.ai/xxxx یا شناسه جلسه"
+                style={{ flex: 1 }}
               />
-              <button type="submit" className="call-mini-btn primary">
-                پیوستن
+              <button className="btn-primary-pill" type="submit" disabled={busy || !linkInput.trim()}>
+                <Link2 size={15} /> ورود بومی
               </button>
             </form>
           </div>
 
           {activeChat && (
-            <div className="call-section">
-              <div className="call-section-title">تماس سریع با گفتگوی فعلی ({activeChat.title})</div>
+            <div className="call-quick-chat">
+              <span>گفتگوی فعال: <strong>{activeChat.title}</strong></span>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button
-                  className="choice-chip"
-                  style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
+                  className="btn-secondary-pill"
                   onClick={() => {
-                    onStartChatCall(activeChat.id, false);
                     onClose();
+                    onStartChatCall(activeChat.id, false);
                   }}
                 >
-                  <Phone size={15} />
-                  <span>تماس صوتی</span>
+                  <Phone size={15} /> تماس صوتی
                 </button>
                 <button
-                  className="choice-chip"
-                  style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
+                  className="btn-primary-pill"
                   onClick={() => {
-                    onStartChatCall(activeChat.id, true);
                     onClose();
+                    onStartChatCall(activeChat.id, true);
                   }}
                 >
-                  <Video size={15} />
-                  <span>تماس تصویری</span>
+                  <Video size={15} /> تماس تصویری
                 </button>
               </div>
             </div>
           )}
 
           {ongoing.length > 0 && (
-            <div className="call-section">
-              <div className="call-section-title">تماس‌های گروهی در حال اجرا ({ongoing.length})</div>
-              <div className="call-list">
+            <div>
+              <div className="settings-section-title">تماس‌های در حال برگزاری</div>
+              <div className="call-log-list">
                 {ongoing.map((c) => (
-                  <div key={c.call_id || c.room} className="call-row">
-                    <div className="call-row-badge live">
-                      <Users size={15} />
-                    </div>
-                    <div className="call-row-meta">
-                      <div className="call-row-title">{c.title}</div>
-                      <div className="call-row-sub">{c.video ? 'جلسه تصویری زنده' : 'گفتگوی صوتی زنده'}</div>
+                  <div key={c.call_id} className="call-log-row">
+                    <div>
+                      <strong>{c.title}</strong>
+                      <div style={{ fontSize: '0.75rem', opacity: 0.72 }}>
+                        {c.is_group ? 'تماس گروهی / Meet' : 'تماس مستقیم'}
+                      </div>
                     </div>
                     <button
-                      className="call-mini-btn primary"
+                      className="btn-primary-pill"
                       onClick={() => {
-                        if (c.url && c.token) {
-                          onJoinCallSession(c);
-                          onClose();
-                        } else {
-                          void invoke<CallSessionPayload>('join_bale_group_call', { callId: c.call_id })
-                            .then((joined) => {
-                              onJoinCallSession(joined);
-                              onClose();
-                            })
-                            .catch((err) => onToast(String(err)));
-                        }
+                        onJoinCallSession(c);
+                        onClose();
                       }}
                     >
-                      پیوستن
+                      پیوستن بومی
                     </button>
                   </div>
                 ))}
@@ -274,49 +252,32 @@ export function BaleCallsModal({
             </div>
           )}
 
-          <div className="call-section">
-            <div className="call-section-title">تاریخچه تماس‌های اخیر</div>
+          <div>
+            <div className="settings-section-title">تاریخچه تماس‌ها</div>
             {logs.length === 0 ? (
-              <div className="call-empty">
-                {loading ? 'در حال دریافت تاریخچه تماس‌ها...' : 'تاریخچه تماس فعالی یافت نشد یا هنوز تماسی برقرار نشده است'}
-              </div>
+              <div className="empty-inline">تاریخچه تماس ثبت شده‌ای یافت نشد یا در حالت مهمان هستید.</div>
             ) : (
-              <div className="call-list">
-                {logs.map((item, idx) => (
-                  <div key={`${item.call_id}-${idx}`} className="call-row">
-                    <div className="call-row-badge">
-                      <PhoneCall size={15} />
-                    </div>
-                    <div className="call-row-meta">
-                      <div className="call-row-title">{item.title}</div>
-                      <div className="call-row-sub">
-                        {item.time} • مدت: {formatDuration(item.duration)}
-                        {item.is_group ? ' • تماس گروهی' : ''}
+              <div className="call-log-list">
+                {logs.map((l) => (
+                  <div key={`${l.call_id}-${l.time}`} className="call-log-row">
+                    <div>
+                      <strong>{l.title}</strong>
+                      <div style={{ fontSize: '0.75rem', opacity: 0.72 }}>
+                        {l.time} • {l.duration > 0 ? `${l.duration} ثانیه` : 'بی‌پاسخ / کوتاه'}
                       </div>
                     </div>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      {item.link && (
-                        <button
-                          className="call-mini-btn"
-                          onClick={() => void handleOpenMeetWindow(item.link)}
-                          title="باز کردن لینک meet.bale.ai"
-                        >
-                          <ExternalLink size={13} />
-                        </button>
-                      )}
-                      {item.peer_chat_id && (
-                        <button
-                          className="call-mini-btn"
-                          onClick={() => {
-                            onStartChatCall(item.peer_chat_id, false);
-                            onClose();
-                          }}
-                          title="تماس مجدد"
-                        >
-                          <Phone size={13} />
-                        </button>
-                      )}
-                    </div>
+                    {l.link && (
+                      <button
+                        className="btn-secondary-pill"
+                        onClick={() =>
+                          void invoke('open_bale_meet_window', { meetUrl: l.link }).catch((e) =>
+                            onToast(String(e)),
+                          )
+                        }
+                      >
+                        <ExternalLink size={14} /> لینک
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
