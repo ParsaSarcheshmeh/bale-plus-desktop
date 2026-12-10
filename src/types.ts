@@ -82,10 +82,19 @@ export interface PrivacySnapshot {
 
 export interface AppPreferences {
   accent_color: string;
-  wallpaper: 'clean' | 'lines' | 'grid' | 'mint' | string;
+  bubble_theme: 'brand' | 'classic' | 'slate' | 'sepia' | 'forest' | string;
+  wallpaper: 'clean' | 'lines' | 'grid' | 'mint' | 'dots' | 'midnight' | string;
+  wallpaper_opacity: number;
+  font_family: 'vazirmatn' | 'system' | 'rounded' | 'mono' | string;
   font_size: number;
   bubble_radius: number;
   compact_mode: boolean;
+  animations_enabled: boolean;
+  show_hover_tools: boolean;
+  show_titlebar_status: boolean;
+  privacy_blur: boolean;
+  guard_links: boolean;
+  auto_lock_mins: number;
   auto_load_media: boolean;
   send_on_enter: boolean;
   sound_enabled: boolean;
@@ -101,6 +110,7 @@ export interface StoredSession {
   device_hash_hex: string;
   ghost_mode: boolean;
   strip_fingerprints: boolean;
+  has_pin: boolean;
   theme: 'light' | 'dark' | string;
   prefs: AppPreferences;
 }

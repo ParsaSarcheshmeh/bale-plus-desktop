@@ -1,6 +1,18 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Bell, LogOut, Palette, ShieldCheck, Sliders, User, X } from 'lucide-react';
+import {
+  Bell,
+  FileJson,
+  HardDrive,
+  KeyRound,
+  LogOut,
+  Palette,
+  RefreshCw,
+  ShieldCheck,
+  Sliders,
+  User,
+  X,
+} from 'lucide-react';
 import type { AppPreferences, PrivacySnapshot, StoredSession } from '../types';
 
 interface Props {
@@ -12,22 +24,42 @@ interface Props {
   onUpdateSession: (s: StoredSession) => void;
   onUpdatePrivacy: (p: PrivacySnapshot) => void;
   onOpenPrivacyDrawer: () => void;
+  onLockNow: () => void;
+  onToast: (msg: string) => void;
   onLogout: () => void;
 }
 
 const ACCENTS = [
   { name: 'بله زمردی', value: '#00a884' },
+  { name: 'آبی تلگرامی', value: '#2aabee' },
   { name: 'آبی اقیانوسی', value: '#0284c7' },
   { name: 'بنفش عمیق', value: '#7c3aed' },
   { name: 'یاقوتی', value: '#e11d48' },
   { name: 'کهربایی', value: '#d97706' },
 ];
 
+const BUBBLE_THEMES = [
+  { id: 'brand', label: 'هماهنگ برند' },
+  { id: 'classic', label: 'کلاسیک' },
+  { id: 'slate', label: 'اسلیت سرد' },
+  { id: 'sepia', label: 'سپیا گرم' },
+  { id: 'forest', label: 'سبز جنگلی' },
+];
+
 const WALLPAPERS = [
   { id: 'clean', label: 'ساده و خلوت' },
-  { id: 'lines', label: 'خطوط مورب نرم' },
+  { id: 'lines', label: 'طرح تلگرامی' },
   { id: 'grid', label: 'شبکه هندسی' },
+  { id: 'dots', label: 'نقطه‌چین' },
   { id: 'mint', label: 'نعنایی روشن' },
+  { id: 'midnight', label: 'سرمه‌ای عمیق' },
+];
+
+const FONTS = [
+  { id: 'vazirmatn', label: 'وزیرمتن (پیش‌فرض)' },
+  { id: 'system', label: 'فونت سیستم' },
+  { id: 'rounded', label: 'گرد و نرم' },
+  { id: 'mono', label: 'کدنویسی خوانا' },
 ];
 
 export function SettingsModal({
@@ -39,10 +71,18 @@ export function SettingsModal({
   onUpdateSession,
   onUpdatePrivacy,
   onOpenPrivacyDrawer,
+  onLockNow,
+  onToast,
   onLogout,
 }: Props) {
-  const [tab, setTab] = useState<'account' | 'appearance' | 'privacy' | 'behavior'>('appearance');
+  const [tab, setTab] = useState<'appearance' | 'privacy' | 'behavior' | 'account'>('appearance');
   const [prefs, setPrefs] = useState<AppPreferences>(session.prefs);
+  const [pinInput, setPinInput] = useState('');
+  const [cacheBytes, setCacheBytes] = useState<number>(0);
+
+  useEffect(() => {
+    void invoke<number>('get_media_cache_size').then(setCacheBytes).catch(() => {});
+  }, []);
 
   const commitPrefs = async (next: AppPreferences) => {
     setPrefs(next);
@@ -66,6 +106,49 @@ export function SettingsModal({
     onUpdatePrivacy(next);
   };
 
+  const handleSavePin = async () => {
+    try {
+      const updated = await invoke<StoredSession>('set_app_pin', {
+        pin: pinInput.trim(),
+        autoLockMins: prefs.auto_lock_mins || 5,
+      });
+      setPinInput('');
+      setPrefs(updated.prefs);
+      onUpdateSession(updated);
+      onToast('رمز عبور محلی با SHA-256 ذخیره شد');
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const handleRemovePin = async () => {
+    const updated = await invoke<StoredSession>('set_app_pin', {
+      pin: null,
+      autoLockMins: 0,
+    });
+    setPrefs(updated.prefs);
+    onUpdateSession(updated);
+    onToast('قفل رمز عبور غیرفعال شد');
+  };
+
+  const handleRotateFingerprint = async () => {
+    const updated = await invoke<StoredSession>('rotate_device_fingerprint');
+    onUpdateSession(updated);
+    onToast('شناسه دستگاه تصادفی جدید ساخته شد');
+  };
+
+  const handleClearCache = async () => {
+    const freed = await invoke<number>('clear_media_cache');
+    setCacheBytes(0);
+    onToast(`${(freed / 1024).toFixed(1)} KB حافظه رسانه پاک‌سازی شد`);
+  };
+
+  const handleExportAudit = async () => {
+    const report = await invoke<string>('export_privacy_report');
+    await navigator.clipboard.writeText(report);
+    onToast('گزارش امنیتی JSON در کلیپ‌بورد کپی شد');
+  };
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="settings-modal" onClick={(e) => e.stopPropagation()}>
@@ -77,29 +160,29 @@ export function SettingsModal({
           </button>
           <button className={`settings-nav-btn ${tab === 'privacy' ? 'active' : ''}`} onClick={() => setTab('privacy')}>
             <ShieldCheck size={16} />
-            <span>حریم خصوصی و فایل‌ها</span>
+            <span>حریم خصوصی و امنیت</span>
           </button>
           <button className={`settings-nav-btn ${tab === 'behavior' ? 'active' : ''}`} onClick={() => setTab('behavior')}>
             <Bell size={16} />
-            <span>رفتار و اعلان‌ها</span>
+            <span>رفتار و صدا</span>
           </button>
           <button className={`settings-nav-btn ${tab === 'account' ? 'active' : ''}`} onClick={() => setTab('account')}>
             <User size={16} />
             <span>حساب کاربری</span>
           </button>
           <div style={{ marginTop: 'auto', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-            نسخه ۰.۱.۰ • Rust Native
+            نسخه ۰.۱.۰ • Cross-Platform
           </div>
         </div>
 
         <div className="settings-body">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18 }}>
             <div style={{ fontWeight: 800, fontSize: '1rem', display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Sliders size={17} color="var(--bale-primary)" />
+              <Sliders size={17} color="var(--tg-accent)" />
               <span>
-                {tab === 'appearance' && 'ظاهر و شخصی‌سازی'}
-                {tab === 'privacy' && 'حریم خصوصی و بارگذاری رسانه'}
-                {tab === 'behavior' && 'رفتار گفتگو و صدا'}
+                {tab === 'appearance' && 'ظاهر و شخصی‌سازی پیشرفته'}
+                {tab === 'privacy' && 'امنیت، قفل برنامه و حریم خصوصی'}
+                {tab === 'behavior' && 'رفتار گفتگو و اعلان‌ها'}
                 {tab === 'account' && 'حساب کاربری و نشست'}
               </span>
             </div>
@@ -119,23 +202,45 @@ export function SettingsModal({
               </div>
 
               <div className="setting-block">
-                <div className="setting-title">رنگ اصلی برنامه</div>
-                <div className="swatch-row">
+                <div className="setting-title">رنگ اصلی و انتخاب دلخواه</div>
+                <div className="swatch-row" style={{ alignItems: 'center', flexWrap: 'wrap' }}>
                   {ACCENTS.map((a) => (
                     <button
                       key={a.value}
-                      className={`swatch-btn ${prefs.accent_color === a.value ? 'active' : ''}`}
+                      className={`swatch-btn ${prefs.accent_color.toLowerCase() === a.value.toLowerCase() ? 'active' : ''}`}
                       style={{ background: a.value }}
                       onClick={() => void commitPrefs({ ...prefs, accent_color: a.value })}
                       title={a.name}
                     />
                   ))}
+                  <input
+                    type="color"
+                    value={prefs.accent_color}
+                    onChange={(e) => void commitPrefs({ ...prefs, accent_color: e.target.value })}
+                    title="انتخاب رنگ دلخواه"
+                    style={{ width: 32, height: 32, border: 'none', background: 'transparent', cursor: 'pointer' }}
+                  />
                 </div>
               </div>
 
               <div className="setting-block">
-                <div className="setting-title">طرح پس‌زمینه گفتگو</div>
-                <div className="chip-grid">
+                <div className="setting-title">تم حباب‌های پیام</div>
+                <div className="chip-grid" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
+                  {BUBBLE_THEMES.map((b) => (
+                    <button
+                      key={b.id}
+                      className={`choice-chip ${prefs.bubble_theme === b.id ? 'active' : ''}`}
+                      onClick={() => void commitPrefs({ ...prefs, bubble_theme: b.id })}
+                    >
+                      {b.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="setting-block">
+                <div className="setting-title">طرح پس‌زمینه و شدت نقش ({prefs.wallpaper_opacity}%)</div>
+                <div className="chip-grid" style={{ gridTemplateColumns: 'repeat(3, 1fr)', marginBottom: 10 }}>
                   {WALLPAPERS.map((w) => (
                     <button
                       key={w.id}
@@ -146,6 +251,29 @@ export function SettingsModal({
                     </button>
                   ))}
                 </div>
+                <input
+                  type="range"
+                  min={2}
+                  max={16}
+                  value={prefs.wallpaper_opacity}
+                  onChange={(e) => void commitPrefs({ ...prefs, wallpaper_opacity: Number(e.target.value) })}
+                  style={{ width: '100%', accentColor: 'var(--tg-accent)' }}
+                />
+              </div>
+
+              <div className="setting-block">
+                <div className="setting-title">نوع قلم (Font Family)</div>
+                <div className="chip-grid">
+                  {FONTS.map((f) => (
+                    <button
+                      key={f.id}
+                      className={`choice-chip ${prefs.font_family === f.id ? 'active' : ''}`}
+                      onClick={() => void commitPrefs({ ...prefs, font_family: f.id })}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="setting-block">
@@ -153,10 +281,10 @@ export function SettingsModal({
                 <input
                   type="range"
                   min={12}
-                  max={18}
+                  max={19}
                   value={prefs.font_size}
                   onChange={(e) => void commitPrefs({ ...prefs, font_size: Number(e.target.value) })}
-                  style={{ width: '100%', accentColor: 'var(--bale-primary)' }}
+                  style={{ width: '100%', accentColor: 'var(--tg-accent)' }}
                 />
               </div>
 
@@ -164,18 +292,18 @@ export function SettingsModal({
                 <div className="setting-title">گردی گوشه حباب پیام‌ها ({prefs.bubble_radius}px)</div>
                 <input
                   type="range"
-                  min={8}
-                  max={22}
+                  min={4}
+                  max={24}
                   value={prefs.bubble_radius}
                   onChange={(e) => void commitPrefs({ ...prefs, bubble_radius: Number(e.target.value) })}
-                  style={{ width: '100%', accentColor: 'var(--bale-primary)' }}
+                  style={{ width: '100%', accentColor: 'var(--tg-accent)' }}
                 />
               </div>
 
               <div className="toggle-row">
                 <div>
                   <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>نمای فشرده لیست گفتگوها</div>
-                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>نمایش گفت‌وگوهای بیشتر در ارتفاع صفحه</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>نمایش گفتگوهای بیشتر در ارتفاع صفحه</div>
                 </div>
                 <input
                   type="checkbox"
@@ -184,11 +312,123 @@ export function SettingsModal({
                   className="bale-check"
                 />
               </div>
+
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>انیمیشن‌های اسپرینگ و حرکتی</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>خاموش کردن برای کاهش حرکت و مصرف کمتر</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.animations_enabled}
+                  onChange={() => void commitPrefs({ ...prefs, animations_enabled: !prefs.animations_enabled })}
+                  className="bale-check"
+                />
+              </div>
+
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>ابزارک سریع روی حباب پیام‌ها</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>نمایش دکمه‌های پاسخ/هدایت هنگام حرکت ماوس</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.show_hover_tools}
+                  onChange={() => void commitPrefs({ ...prefs, show_hover_tools: !prefs.show_hover_tools })}
+                  className="bale-check"
+                />
+              </div>
+
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>نمایش شمارنده مسدودسازی در نوار عنوان</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>نشان دادن وضعیت سپر در نوار بالای ویندوز</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.show_titlebar_status}
+                  onChange={() => void commitPrefs({ ...prefs, show_titlebar_status: !prefs.show_titlebar_status })}
+                  className="bale-check"
+                />
+              </div>
             </div>
           )}
 
           {tab === 'privacy' && (
             <div className="settings-section">
+              <div className="setting-block">
+                <div className="setting-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <KeyRound size={15} color="var(--tg-accent)" />
+                  <span>قفل رمز عبور محلی ({session.has_pin ? 'فعال' : 'غیرفعال'})</span>
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+                  <input
+                    type="password"
+                    className="bale-input"
+                    style={{ marginBottom: 0, flex: 1 }}
+                    placeholder={session.has_pin ? 'رمز جدید برای تغییر...' : 'حداقل ۴ کاراکتر...'}
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value)}
+                    dir="ltr"
+                  />
+                  <button type="button" className="btn-primary" style={{ width: 'auto', padding: '0 14px' }} onClick={() => void handleSavePin()}>
+                    ذخیره رمز
+                  </button>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>قفل خودکار پس از عدم فعالیت:</div>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    {[0, 1, 5, 15].map((mins) => (
+                      <button
+                        key={mins}
+                        type="button"
+                        className={`choice-chip ${prefs.auto_lock_mins === mins ? 'active' : ''}`}
+                        style={{ padding: '4px 9px' }}
+                        onClick={() => void commitPrefs({ ...prefs, auto_lock_mins: mins })}
+                      >
+                        {mins === 0 ? 'خاموش' : `${mins} دقیقه`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {session.has_pin && (
+                  <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                    <button type="button" className="btn-ghost" style={{ marginTop: 0 }} onClick={() => { onClose(); onLockNow(); }}>
+                      قفل فوری اکنون
+                    </button>
+                    <button type="button" className="btn-ghost" style={{ marginTop: 0, color: '#e53935' }} onClick={() => void handleRemovePin()}>
+                      حذف رمز عبور
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>پرده حریم خصوصی (تار کردن سایدبار)</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>محافظت در برابر دید زدن صفحه در محیط عمومی</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.privacy_blur}
+                  onChange={() => void commitPrefs({ ...prefs, privacy_blur: !prefs.privacy_blur })}
+                  className="bale-check"
+                />
+              </div>
+
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>پاک‌سازی ردیاب لینک‌ها (UTM Guard)</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>حذف پارامترهای ردیابی و تایید پیش از باز کردن لینک خارجی</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.guard_links}
+                  onChange={() => void commitPrefs({ ...prefs, guard_links: !prefs.guard_links })}
+                  className="bale-check"
+                />
+              </div>
+
               <div className="toggle-row">
                 <div>
                   <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>حالت روح (Ghost Mode)</div>
@@ -200,15 +440,22 @@ export function SettingsModal({
               <div className="toggle-row">
                 <div>
                   <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>ناشناس‌سازی شناسه دستگاه</div>
-                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>ارسال هش تصادفی به‌جای اطلاعات سخت‌افزاری</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                    هش فعلی: <span dir="ltr">{session.device_hash_hex.slice(0, 12)}...</span>
+                  </div>
                 </div>
-                <input type="checkbox" checked={privacy.strip_fingerprints} onChange={toggleFingerprints} className="bale-check" />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <button type="button" className="icon-btn" onClick={() => void handleRotateFingerprint()} title="ساخت شناسه تصادفی جدید">
+                    <RefreshCw size={15} />
+                  </button>
+                  <input type="checkbox" checked={privacy.strip_fingerprints} onChange={toggleFingerprints} className="bale-check" />
+                </div>
               </div>
 
               <div className="toggle-row">
                 <div>
                   <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>بارگذاری خودکار تصاویر و استیکرها</div>
-                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>دریافت خودکار تصاویر از CDN بله از طریق فایروال Rust</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>خاموش کردن برای کاهش درخواست خودکار به CDN</div>
                 </div>
                 <input
                   type="checkbox"
@@ -218,15 +465,41 @@ export function SettingsModal({
                 />
               </div>
 
-              <button
-                className="btn-ghost"
-                onClick={() => {
-                  onClose();
-                  onOpenPrivacyDrawer();
-                }}
-              >
-                باز کردن گزارش کامل سپر حریم خصوصی ({privacy.blocked_count} مسدودشده)
-              </button>
+              <div className="setting-block" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <HardDrive size={16} color="var(--tg-accent)" />
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: '0.84rem' }}>حافظه پنهان رسانه‌ها</div>
+                    <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
+                      حجم فعلی: {(cacheBytes / (1024 * 1024)).toFixed(2)} MB
+                    </div>
+                  </div>
+                </div>
+                <button type="button" className="choice-chip" onClick={() => void handleClearCache()}>
+                  پاک‌سازی کش
+                </button>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <button
+                  className="btn-ghost"
+                  style={{ marginTop: 0 }}
+                  onClick={() => {
+                    onClose();
+                    onOpenPrivacyDrawer();
+                  }}
+                >
+                  گزارش زنده فایروال ({privacy.blocked_count})
+                </button>
+                <button
+                  className="btn-ghost"
+                  style={{ marginTop: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
+                  onClick={() => void handleExportAudit()}
+                >
+                  <FileJson size={14} />
+                  <span>کپی ممیزی JSON</span>
+                </button>
+              </div>
             </div>
           )}
 
@@ -278,7 +551,7 @@ export function SettingsModal({
                 onClick={onLogout}
               >
                 <LogOut size={15} />
-                خروج از حساب و پاک‌سازی نشست محلی
+                خروج از حساب و پاک‌سازی کامل داده‌ها
               </button>
             </div>
           )}

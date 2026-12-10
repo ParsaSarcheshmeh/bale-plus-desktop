@@ -24,6 +24,12 @@ pub fn run() {
             engine: engine.clone(),
         })
         .setup(move |app| {
+            use tauri::Manager;
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png")) {
+                    let _ = win.set_icon(icon);
+                }
+            }
             let handle = app.handle().clone();
             let eng = engine.clone();
             tauri::async_runtime::spawn(async move {
@@ -53,6 +59,12 @@ pub fn run() {
             commands::delete_chat_message,
             commands::toggle_chat_pin,
             commands::forward_chat_message,
+            commands::set_app_pin,
+            commands::verify_app_pin,
+            commands::rotate_device_fingerprint,
+            commands::export_privacy_report,
+            commands::get_media_cache_size,
+            commands::clear_media_cache,
             commands::save_theme_pref,
             commands::wipe_local_data,
         ])
