@@ -44,6 +44,12 @@ export interface ChatDialog {
   category: 'private' | 'group' | 'channel' | 'bot' | string;
   avatar_initials: string;
   avatar_color: string;
+  avatar_file_id?: string | null;
+  avatar_access_hash?: string | null;
+  avatar_storage_version?: number | null;
+  handle?: string | null;
+  is_official?: boolean;
+  is_bot?: boolean;
   last_message: string;
   last_time: string;
   unread: number;

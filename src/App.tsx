@@ -3,9 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
   ArrowDown,
-  BadgeCheck,
   BellOff,
-  Bookmark,
   Check,
   CheckCheck,
   ChevronDown,
@@ -39,6 +37,7 @@ import { LockScreen } from './components/LockScreen';
 import { LoginView } from './components/LoginView';
 import { MediaBubble } from './components/MediaBubble';
 import { NavDrawer } from './components/NavDrawer';
+import { PeerAvatar, PeerBadges } from './components/PeerAvatar';
 import { PrivacyDrawer } from './components/PrivacyDrawer';
 import { SettingsModal } from './components/SettingsModal';
 import { TitleBar } from './components/TitleBar';
@@ -879,19 +878,19 @@ export function App() {
                   setContextMenu({ kind: 'dialog', x: e.clientX, y: e.clientY, dialog: d, isMuted });
                 }}
               >
-                <div
+                <PeerAvatar
+                  dialog={d}
                   className="avatar-circle tg-dialog-avatar"
-                  style={{ background: isSaved ? 'var(--tg-accent)' : d.avatar_color }}
-                >
-                  {isSaved ? <Bookmark size={20} color="#fff" /> : d.avatar_initials}
-                  {d.online && !isSaved && <span className="online-dot" />}
-                </div>
+                  iconSize={20}
+                  isSaved={isSaved}
+                  showOnline
+                />
 
                 <div className="tg-dialog-body">
                   <div className="tg-dialog-top">
                     <span className="tg-dialog-name">
                       <span className="tg-dialog-name-text">{d.title}</span>
-                      {d.verified && <BadgeCheck size={14} className="tg-verified-icon" />}
+                      <PeerBadges dialog={d} iconSize={14} />
                       {isMuted && <BellOff size={12} className="tg-muted-icon" />}
                     </span>
                     <span className="tg-dialog-time-wrap">
@@ -963,20 +962,17 @@ export function App() {
                 onClick={() => setShowInfoPanel((v) => !v)}
                 title="کلیک برای مشاهده اطلاعات گفتگو"
               >
-                <div
+                <PeerAvatar
+                  dialog={activeChat}
                   className="avatar-circle"
-                  style={{
-                    width: 40,
-                    height: 40,
-                    background: activeChat.id === 'saved' ? 'var(--tg-accent)' : activeChat.avatar_color,
-                  }}
-                >
-                  {activeChat.id === 'saved' ? <Bookmark size={18} color="#fff" /> : activeChat.avatar_initials}
-                </div>
+                  size={40}
+                  iconSize={18}
+                  isSaved={activeChat.id === 'saved'}
+                />
                 <div style={{ minWidth: 0 }}>
                   <div className="tg-peer-title">
                     <span>{activeChat.title}</span>
-                    {activeChat.verified && <BadgeCheck size={15} color="var(--tg-accent)" />}
+                    <PeerBadges dialog={activeChat} iconSize={15} />
                   </div>
                   <div className="tg-peer-sub">
                     {activeChat.online ? <span className="tg-online-text">{activeChat.subtitle}</span> : activeChat.subtitle}

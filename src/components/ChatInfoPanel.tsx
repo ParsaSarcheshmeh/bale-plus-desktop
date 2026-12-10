@@ -1,6 +1,5 @@
 import { useMemo, useState } from 'react';
 import {
-  BadgeCheck,
   Bell,
   BellOff,
   FileText,
@@ -11,6 +10,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { PeerAvatar, PeerBadges } from './PeerAvatar';
 import type { ChatDialog, PrivacySnapshot } from '../types';
 
 interface Props {
@@ -74,12 +74,10 @@ export function ChatInfoPanel({
 
         <div className="tg-info-scroll">
           <div className="tg-info-hero">
-            <div className="tg-info-avatar" style={{ background: chat.avatar_color }}>
-              {chat.avatar_initials}
-            </div>
+            <PeerAvatar dialog={chat} className="tg-info-avatar" iconSize={30} />
             <div className="tg-info-title">
               <span>{chat.title}</span>
-              {chat.verified && <BadgeCheck size={16} color="var(--tg-accent)" />}
+              <PeerBadges dialog={chat} iconSize={16} />
             </div>
             <div className="tg-info-sub">{chat.subtitle}</div>
           </div>
@@ -105,12 +103,24 @@ export function ChatInfoPanel({
 
           <div className="tg-info-section">
             <div className="tg-info-row">
-              <div className="tg-info-row-val">{chat.category === 'channel' ? 'کانال عمومی' : chat.category === 'group' ? 'گروه گفتگو' : chat.category === 'bot' ? 'ربات بله' : 'گفتگوی خصوصی'}</div>
+              <div className="tg-info-row-val">
+                {chat.is_official
+                  ? 'سرویس / حساب رسمی بله'
+                  : chat.category === 'channel'
+                  ? 'کانال عمومی'
+                  : chat.category === 'group'
+                  ? 'گروه گفتگو'
+                  : chat.category === 'bot'
+                  ? 'ربات بله'
+                  : 'گفتگوی خصوصی'}
+              </div>
               <div className="tg-info-row-lbl">نوع گفتگو</div>
             </div>
             <div className="tg-info-row">
-              <div className="tg-info-row-val" dir="ltr" style={{ textAlign: 'right' }}>@{chat.id}</div>
-              <div className="tg-info-row-lbl">شناسه</div>
+              <div className="tg-info-row-val" dir="ltr" style={{ textAlign: 'right' }}>
+                {chat.handle || `@${chat.id}`}
+              </div>
+              <div className="tg-info-row-lbl">{chat.handle ? 'نام کاربری' : 'شناسه گفتگو'}</div>
             </div>
             <div className="tg-info-row">
               <div className="tg-info-row-val">{privacy?.ghost_mode ? 'فعال — تیک خواندن و وضعیت تایپ ارسال نمی‌شود' : 'غیرفعال'}</div>

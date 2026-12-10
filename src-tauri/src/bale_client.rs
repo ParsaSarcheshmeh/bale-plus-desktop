@@ -1,11 +1,12 @@
 use crate::bale_proto::{
     decode_auth_response, decode_get_nasim_file_url, decode_get_upload_url,
-    decode_load_dialogs_response, decode_load_history_response, decode_start_phone_auth,
-    decode_ws_frame, encode_get_nasim_file_url, encode_get_upload_url, encode_load_dialogs,
-    encode_load_groups, encode_load_history, encode_load_users, encode_reaction,
-    encode_send_document_message, encode_send_text_message, encode_start_phone_auth,
-    encode_validate_code, encode_validate_password, encode_ws_rpc_envelope, frame_grpc_web,
-    unframe_grpc_web, ProtoField, ProtoReader, WsFrameKind, BALE_CLIENT_HELLO, BALE_SERVER_HELLO,
+    decode_load_dialogs_response, decode_load_groups_response, decode_load_history_response,
+    decode_load_users_response, decode_start_phone_auth, decode_ws_frame,
+    encode_get_nasim_file_url, encode_get_upload_url, encode_load_dialogs, encode_load_groups,
+    encode_load_history, encode_load_users, encode_reaction, encode_send_document_message,
+    encode_send_text_message, encode_start_phone_auth, encode_validate_code,
+    encode_validate_password, encode_ws_rpc_envelope, frame_grpc_web, unframe_grpc_web,
+    DecodedEntity, WsFrameKind, BALE_CLIENT_HELLO, BALE_SERVER_HELLO,
 };
 use crate::privacy::PrivacyFirewall;
 use crate::storage::{self, AppPreferences, StoredSession};
@@ -74,6 +75,18 @@ pub struct ChatDialog {
     pub category: String,
     pub avatar_initials: String,
     pub avatar_color: String,
+    #[serde(default)]
+    pub avatar_file_id: Option<String>,
+    #[serde(default)]
+    pub avatar_access_hash: Option<String>,
+    #[serde(default)]
+    pub avatar_storage_version: Option<i32>,
+    #[serde(default)]
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub is_official: bool,
+    #[serde(default)]
+    pub is_bot: bool,
     pub last_message: String,
     pub last_time: String,
     pub unread: u32,
@@ -428,115 +441,181 @@ impl BaleEngine {
 
     pub async fn load_user_dialogs(&self) -> Result<Vec<ChatDialog>, String> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let req = encode_load_dialogs(now_ms, 60);
+        let req = encode_load_dialogs(now_ms, 80);
         let resp = self
             .ws_call("bale.messaging.v2.Messaging", "LoadDialogs", req)
             .await?;
         let decoded = decode_load_dialogs_response(&resp);
 
+        let mut user_map: HashMap<i32, DecodedEntity> = HashMap::new();
+        let mut group_map: HashMap<i32, DecodedEntity> = HashMap::new();
+
         {
             let mut names = self.peer_names.lock().await;
             let mut hashes = self.peer_hashes.lock().await;
-            for u in &decoded.users {
-                if !u.title.is_empty() {
-                    names.insert((1, u.id), u.title.clone());
+            for u in decoded.users {
+                if let Some(name) = u.best_display_name() {
+                    names.insert((1, u.id), name);
                 }
-                hashes.insert((1, u.id), u.access_hash);
+                if u.access_hash != 0 {
+                    hashes.insert((1, u.id), u.access_hash);
+                }
+                user_map.insert(u.id, u);
             }
-            for g in &decoded.groups {
-                if !g.title.is_empty() {
-                    names.insert((2, g.id), g.title.clone());
+            for g in decoded.groups {
+                if let Some(name) = g.best_display_name() {
+                    names.insert((2, g.id), name);
                 }
-                hashes.insert((2, g.id), g.access_hash);
+                if g.access_hash != 0 {
+                    hashes.insert((2, g.id), g.access_hash);
+                }
+                group_map.insert(g.id, g);
             }
         }
 
+        // Gather ALL user peers needed for dialogs & message senders that lack full entity/name data
         let missing_users: Vec<(i32, i64)> = {
             let names = self.peer_names.lock().await;
-            decoded
-                .user_peers
-                .iter()
-                .copied()
-                .filter(|(id, _)| !names.contains_key(&(1, *id)))
-                .take(40)
-                .collect()
+            let hashes = self.peer_hashes.lock().await;
+            let mut seen: HashMap<i32, i64> = HashMap::new();
+
+            for d in &decoded.dialogs {
+                if d.peer_type == 1 && d.peer_id != 0 {
+                    let known = user_map
+                        .get(&d.peer_id)
+                        .and_then(|u| u.best_display_name())
+                        .is_some();
+                    if !known || !names.contains_key(&(1, d.peer_id)) {
+                        let h = if d.access_hash != 0 {
+                            d.access_hash
+                        } else {
+                            *hashes.get(&(1, d.peer_id)).unwrap_or(&0)
+                        };
+                        seen.entry(d.peer_id)
+                            .and_modify(|prev| {
+                                if *prev == 0 && h != 0 {
+                                    *prev = h;
+                                }
+                            })
+                            .or_insert(h);
+                    }
+                }
+                if d.sender_uid != 0 {
+                    let known = user_map
+                        .get(&d.sender_uid)
+                        .and_then(|u| u.best_display_name())
+                        .is_some();
+                    if !known {
+                        let h = *hashes.get(&(1, d.sender_uid)).unwrap_or(&0);
+                        seen.entry(d.sender_uid).or_insert(h);
+                    }
+                }
+            }
+            for &(id, h) in &decoded.user_peers {
+                if id != 0 {
+                    let known = user_map
+                        .get(&id)
+                        .and_then(|u| u.best_display_name())
+                        .is_some();
+                    if !known || !names.contains_key(&(1, id)) {
+                        seen.entry(id)
+                            .and_modify(|prev| {
+                                if *prev == 0 && h != 0 {
+                                    *prev = h;
+                                }
+                            })
+                            .or_insert(h);
+                    }
+                }
+            }
+
+            seen.into_iter().take(200).collect()
         };
-        if !missing_users.is_empty() {
+
+        for chunk in missing_users.chunks(40) {
             if let Ok(ur) = self
-                .ws_call("bale.users.v1.Users", "LoadUsers", encode_load_users(&missing_users))
+                .ws_call("bale.users.v1.Users", "LoadUsers", encode_load_users(chunk))
                 .await
             {
-                let mut r = ProtoReader::new(&ur);
+                let loaded = decode_load_users_response(&ur);
                 let mut names = self.peer_names.lock().await;
                 let mut hashes = self.peer_hashes.lock().await;
-                while let Ok(Some((1, ProtoField::Bytes(ub)))) = r.next_field() {
-                    let mut u_id = 0i32;
-                    let mut u_hash = 0i64;
-                    let mut u_name = String::new();
-                    let mut ur2 = ProtoReader::new(ub);
-                    while let Ok(Some((f, v))) = ur2.next_field() {
-                        match (f, v) {
-                            (1, ProtoField::Varint(id)) => u_id = id as i32,
-                            (2, ProtoField::Varint(h)) => u_hash = h as i64,
-                            (3, ProtoField::Bytes(b)) => u_name = String::from_utf8_lossy(b).to_string(),
-                            _ => {}
-                        }
+                for u in loaded {
+                    if let Some(name) = u.best_display_name() {
+                        names.insert((1, u.id), name);
                     }
-                    if u_id != 0 {
-                        if !u_name.is_empty() {
-                            names.insert((1, u_id), u_name);
-                        }
-                        hashes.insert((1, u_id), u_hash);
+                    if u.access_hash != 0 {
+                        hashes.insert((1, u.id), u.access_hash);
                     }
+                    user_map.insert(u.id, u);
                 }
             }
         }
 
         let missing_groups: Vec<(i32, i64)> = {
             let names = self.peer_names.lock().await;
-            decoded
-                .group_peers
-                .iter()
-                .copied()
-                .filter(|(id, _)| !names.contains_key(&(2, *id)))
-                .take(40)
-                .collect()
+            let hashes = self.peer_hashes.lock().await;
+            let mut seen: HashMap<i32, i64> = HashMap::new();
+
+            for d in &decoded.dialogs {
+                if d.peer_type == 2 && d.peer_id != 0 {
+                    let known = group_map
+                        .get(&d.peer_id)
+                        .and_then(|g| g.best_display_name())
+                        .is_some();
+                    if !known || !names.contains_key(&(2, d.peer_id)) {
+                        let h = if d.access_hash != 0 {
+                            d.access_hash
+                        } else {
+                            *hashes.get(&(2, d.peer_id)).unwrap_or(&0)
+                        };
+                        seen.entry(d.peer_id).or_insert(h);
+                    }
+                }
+            }
+            for &(id, h) in &decoded.group_peers {
+                if id != 0 {
+                    let known = group_map
+                        .get(&id)
+                        .and_then(|g| g.best_display_name())
+                        .is_some();
+                    if !known || !names.contains_key(&(2, id)) {
+                        seen.entry(id)
+                            .and_modify(|prev| {
+                                if *prev == 0 && h != 0 {
+                                    *prev = h;
+                                }
+                            })
+                            .or_insert(h);
+                    }
+                }
+            }
+
+            seen.into_iter().take(200).collect()
         };
-        if !missing_groups.is_empty() {
+
+        for chunk in missing_groups.chunks(40) {
             if let Ok(gr) = self
-                .ws_call("bale.groups.v1.Groups", "LoadGroups", encode_load_groups(&missing_groups))
+                .ws_call("bale.groups.v1.Groups", "LoadGroups", encode_load_groups(chunk))
                 .await
             {
-                let mut r = ProtoReader::new(&gr);
+                let loaded = decode_load_groups_response(&gr);
                 let mut names = self.peer_names.lock().await;
                 let mut hashes = self.peer_hashes.lock().await;
-                while let Ok(Some((1, ProtoField::Bytes(gb)))) = r.next_field() {
-                    let mut g_id = 0i32;
-                    let mut g_hash = 0i64;
-                    let mut g_title = String::new();
-                    let mut gr2 = ProtoReader::new(gb);
-                    while let Ok(Some((f, v))) = gr2.next_field() {
-                        match (f, v) {
-                            (1, ProtoField::Varint(id)) => g_id = id as i32,
-                            (2, ProtoField::Varint(h)) => g_hash = h as i64,
-                            (3, ProtoField::Bytes(b)) => g_title = String::from_utf8_lossy(b).to_string(),
-                            _ => {}
-                        }
+                for g in loaded {
+                    if let Some(name) = g.best_display_name() {
+                        names.insert((2, g.id), name);
                     }
-                    if g_id != 0 {
-                        if !g_title.is_empty() {
-                            names.insert((2, g_id), g_title);
-                        }
-                        hashes.insert((2, g_id), g_hash);
+                    if g.access_hash != 0 {
+                        hashes.insert((2, g.id), g.access_hash);
                     }
+                    group_map.insert(g.id, g);
                 }
             }
         }
 
         let names = self.peer_names.lock().await;
         let hashes = self.peer_hashes.lock().await;
-        let group_types: HashMap<i32, i32> = decoded.groups.iter().map(|g| (g.id, g.group_type)).collect();
-        let bot_flags: HashMap<i32, bool> = decoded.users.iter().map(|u| (u.id, u.is_bot)).collect();
         let (existing_msgs, existing_pinned): (HashMap<String, Vec<ChatMessage>>, HashMap<String, bool>) = {
             let prev = self.dialogs.lock().await;
             (
@@ -549,27 +628,140 @@ impl BaleEngine {
             .dialogs
             .into_iter()
             .map(|d| {
-                let title = names
-                    .get(&(d.peer_type, d.peer_id))
-                    .cloned()
-                    .unwrap_or_else(|| format!("گفتگو {}", d.peer_id));
+                let entity = if d.peer_type == 1 {
+                    user_map.get(&d.peer_id)
+                } else {
+                    group_map.get(&d.peer_id)
+                };
+
+                let title = entity
+                    .and_then(|e| e.best_display_name())
+                    .or_else(|| names.get(&(d.peer_type, d.peer_id)).cloned())
+                    .or_else(|| {
+                        if entity.map(|e| e.is_deleted).unwrap_or(false) {
+                            Some("حساب حذف‌شده".to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        if d.peer_type == 1 {
+                            format!("کاربر {}", d.peer_id)
+                        } else {
+                            format!("گروه {}", d.peer_id)
+                        }
+                    });
+
                 let hash = if d.access_hash != 0 {
                     d.access_hash
+                } else if let Some(eh) = entity.map(|e| e.access_hash).filter(|&h| h != 0) {
+                    eh
                 } else {
                     *hashes.get(&(d.peer_type, d.peer_id)).unwrap_or(&1)
                 };
+
+                let ex_peer_type = entity
+                    .map(|e| e.ex_info.ex_peer_type)
+                    .filter(|&t| t != 0)
+                    .unwrap_or(d.ex_info.ex_peer_type);
+                let peer_identity = entity
+                    .map(|e| e.ex_info.peer_identity)
+                    .filter(|&t| t != 0)
+                    .unwrap_or(d.ex_info.peer_identity);
+
+                let handle = entity
+                    .map(|e| e.normalized_handle())
+                    .filter(|h| !h.is_empty());
+                let handle_lower = handle
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim_start_matches('@')
+                    .to_ascii_lowercase();
+                let title_lower = title.to_ascii_lowercase();
+
+                let raw_is_bot = d.peer_type == 1
+                    && (entity.map(|e| e.is_effectively_bot()).unwrap_or(false)
+                        || ex_peer_type == 4);
+                let is_official_bale = matches!(
+                    handle_lower.as_str(),
+                    "bale"
+                        | "bale_news"
+                        | "balenews"
+                        | "balesupport"
+                        | "balepay"
+                        | "wallet"
+                        | "security"
+                        | "support"
+                ) || (d.peer_type == 1
+                    && (d.peer_id == 1
+                        || d.peer_id == 10
+                        || (peer_identity >= 1
+                            && (title.contains("بله") || title_lower.contains("bale")))));
+                let is_official = is_official_bale || peer_identity == 2;
+                let verified = peer_identity >= 1 || is_official_bale;
+
+                let is_channel = d.peer_type != 1
+                    && (entity.map(|e| e.group_type).unwrap_or(0) == 1 || ex_peer_type == 3);
+                let is_bot = raw_is_bot && !is_official_bale;
+
                 let category = if d.peer_type == 1 {
-                    if *bot_flags.get(&d.peer_id).unwrap_or(&false) {
+                    if is_bot {
                         "bot"
                     } else {
                         "private"
                     }
-                } else if *group_types.get(&d.peer_id).unwrap_or(&0) == 1 {
+                } else if is_channel {
                     "channel"
                 } else {
                     "group"
                 }
                 .to_string();
+
+                let members_label = entity
+                    .and_then(|e| e.members_count)
+                    .filter(|&c| c > 0)
+                    .map(|c| format!("{c} عضو"));
+
+                let subtitle = if is_official_bale {
+                    match handle.as_deref() {
+                        Some(h) => format!("{h} • سرویس رسمی بله"),
+                        None => "حساب رسمی و اطلاع‌رسانی بله".to_string(),
+                    }
+                } else if is_bot {
+                    match (verified, handle.as_deref()) {
+                        (true, Some(h)) => format!("{h} • ربات تاییدشده"),
+                        (true, None) => "ربات تاییدشده بله".to_string(),
+                        (false, Some(h)) => format!("{h} • ربات بله"),
+                        (false, None) => "ربات هوشمند بله".to_string(),
+                    }
+                } else if is_channel {
+                    match (members_label.as_deref(), handle.as_deref()) {
+                        (Some(m), Some(h)) => format!("{m} • {h}"),
+                        (Some(m), None) => m.to_string(),
+                        (None, Some(h)) => format!("{h} • کانال عمومی"),
+                        (None, None) => "کانال بله".to_string(),
+                    }
+                } else if d.peer_type != 1 {
+                    match members_label.as_deref() {
+                        Some(m) => format!("{m} • گروه گفتگو"),
+                        None => "گروه گفتگو".to_string(),
+                    }
+                } else if let Some(h) = handle.as_deref() {
+                    h.to_string()
+                } else {
+                    "گفتگوی خصوصی".to_string()
+                };
+
+                let (avatar_file_id, avatar_access_hash, avatar_storage_version) = entity
+                    .and_then(|e| e.avatar.as_ref())
+                    .map(|a| {
+                        (
+                            Some(a.file_id.to_string()),
+                            Some(a.access_hash.to_string()),
+                            a.storage_version,
+                        )
+                    })
+                    .unwrap_or((None, None, None));
 
                 let id = format!("{}:{}:{}", d.peer_type, d.peer_id, hash);
                 let cached_msgs = existing_msgs.get(&id).cloned().unwrap_or_default();
@@ -579,8 +771,14 @@ impl BaleEngine {
                     id,
                     title: title.clone(),
                     category,
-                    avatar_initials: title.chars().take(2).collect(),
+                    avatar_initials: dialog_initials(&title),
                     avatar_color: pick_avatar_color(d.peer_id),
+                    avatar_file_id,
+                    avatar_access_hash,
+                    avatar_storage_version,
+                    handle,
+                    is_official,
+                    is_bot,
                     last_message: if d.last_text.is_empty() {
                         "پیام".to_string()
                     } else {
@@ -589,9 +787,9 @@ impl BaleEngine {
                     last_time: format_bale_time(d.date),
                     unread: d.unread_count.max(0) as u32,
                     pinned: is_pinned,
-                    verified: false,
+                    verified,
                     online: false,
-                    subtitle: "متصل از طریق WebSocket امن بله".to_string(),
+                    subtitle,
                     messages: cached_msgs,
                 }
             })
@@ -621,9 +819,13 @@ impl BaleEngine {
 
         {
             let mut names = self.peer_names.lock().await;
-            for u in users {
-                if !u.title.is_empty() {
-                    names.insert((1, u.id), u.title);
+            let mut hashes = self.peer_hashes.lock().await;
+            for u in &users {
+                if let Some(name) = u.best_display_name() {
+                    names.insert((1, u.id), name);
+                }
+                if u.access_hash != 0 {
+                    hashes.insert((1, u.id), u.access_hash);
                 }
             }
         }
@@ -708,6 +910,30 @@ impl BaleEngine {
         let mut dialogs = self.dialogs.lock().await;
         if let Some(chat) = dialogs.iter_mut().find(|d| d.id == chat_id) {
             chat.messages = messages.clone();
+            if peer_type == 1 {
+                if let Some(u) = users.iter().find(|u| u.id == peer_id) {
+                    if let Some(name) = u.best_display_name() {
+                        chat.title = name;
+                        chat.avatar_initials = dialog_initials(&chat.title);
+                    }
+                    if chat.avatar_file_id.is_none() {
+                        if let Some(av) = &u.avatar {
+                            chat.avatar_file_id = Some(av.file_id.to_string());
+                            chat.avatar_access_hash = Some(av.access_hash.to_string());
+                            chat.avatar_storage_version = av.storage_version;
+                        }
+                    }
+                    if chat.handle.is_none() {
+                        let h = u.normalized_handle();
+                        if !h.is_empty() {
+                            chat.handle = Some(h);
+                        }
+                    }
+                    if u.is_verified_or_official() {
+                        chat.verified = true;
+                    }
+                }
+            }
         }
         Ok(messages)
     }
@@ -1078,8 +1304,14 @@ impl BaleEngine {
                                 id: chat_id,
                                 title: title.clone(),
                                 category: "private".to_string(),
-                                avatar_initials: title.chars().take(2).collect(),
+                                avatar_initials: dialog_initials(&title),
                                 avatar_color: "#00A884".to_string(),
+                                avatar_file_id: None,
+                                avatar_access_hash: None,
+                                avatar_storage_version: None,
+                                handle: None,
+                                is_official: false,
+                                is_bot: false,
                                 last_message: text,
                                 last_time: chrono::Local::now().format("%H:%M").to_string(),
                                 unread: 1,
@@ -1274,6 +1506,21 @@ pub fn normalize_ir_phone(input: &str) -> Result<String, String> {
     }
 }
 
+fn dialog_initials(title: &str) -> String {
+    let words: Vec<&str> = title.split_whitespace().filter(|w| !w.is_empty()).collect();
+    if words.len() >= 2 {
+        let a = words[0].chars().next().unwrap_or('ب');
+        let b = words[1].chars().next().unwrap_or(' ');
+        format!("{a} {b}").trim().to_string()
+    } else {
+        title
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "ب".to_string())
+    }
+}
+
 fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
     vec![
         ChatDialog {
@@ -1282,6 +1529,12 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
             category: "private".to_string(),
             avatar_initials: "ذ".to_string(),
             avatar_color: "#00A884".to_string(),
+            avatar_file_id: None,
+            avatar_access_hash: None,
+            avatar_storage_version: None,
+            handle: None,
+            is_official: false,
+            is_bot: false,
             last_message: "یادداشت امن و فایل‌های شخصی".to_string(),
             last_time: "۱۴:۲۰".to_string(),
             unread: 0,
@@ -1336,13 +1589,19 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
             category: "channel".to_string(),
             avatar_initials: "ب".to_string(),
             avatar_color: "#0284C7".to_string(),
+            avatar_file_id: None,
+            avatar_access_hash: None,
+            avatar_storage_version: None,
+            handle: Some("@bale_news".to_string()),
+            is_official: true,
+            is_bot: false,
             last_message: "به‌روزرسانی خدمات بانکی و کارت به کارت سریع".to_string(),
             last_time: "۱۳:۴۵".to_string(),
             unread: 3,
             pinned: true,
             verified: true,
             online: false,
-            subtitle: "۴۲۵ هزار عضو".to_string(),
+            subtitle: "۴۲۵ هزار عضو • سرویس رسمی بله".to_string(),
             messages: vec![ChatMessage {
                 id: "c1".to_string(),
                 sender: "کانال رسمی بله".to_string(),
@@ -1364,8 +1623,14 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
             id: "grp-rust".to_string(),
             title: "توسعه‌دهندگان راست ایران".to_string(),
             category: "group".to_string(),
-            avatar_initials: "ر".to_string(),
+            avatar_initials: "ت ر".to_string(),
             avatar_color: "#7C3AED".to_string(),
+            avatar_file_id: None,
+            avatar_access_hash: None,
+            avatar_storage_version: None,
+            handle: None,
+            is_official: false,
+            is_bot: false,
             last_message: "آرش: باینری جدید با WebSocket روی لینوکس عالی اجرا شد!".to_string(),
             last_time: "۱۲:۱۰".to_string(),
             unread: 7,

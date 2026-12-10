@@ -674,12 +674,69 @@ pub struct DecodedReaction {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct DecodedExInfo {
+    pub ex_peer_type: i32,  // 1=private, 2=group, 3=channel, 4=bot, 5=supergroup, 6=thread
+    pub peer_identity: i32, // 0=informal, 1=verified, 2=legal, 3=top_user
+    pub peer_category: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DecodedAvatarLoc {
+    pub file_id: i64,
+    pub access_hash: i64,
+    pub storage_version: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct DecodedEntity {
     pub id: i32,
     pub access_hash: i64,
     pub title: String,
+    pub local_name: String,
+    pub nick: String,
     pub is_bot: bool,
+    pub has_bot_ex_info: bool,
+    pub is_deleted: bool,
+    pub puppeteer: i32,
     pub group_type: i32,
+    pub members_count: Option<i32>,
+    pub ex_info: DecodedExInfo,
+    pub avatar: Option<DecodedAvatarLoc>,
+}
+
+impl DecodedEntity {
+    pub fn best_display_name(&self) -> Option<String> {
+        let local = self.local_name.trim();
+        if !local.is_empty() {
+            return Some(local.to_string());
+        }
+        let title = self.title.trim();
+        if !title.is_empty() {
+            return Some(title.to_string());
+        }
+        let nick = self.nick.trim().trim_start_matches('@');
+        if !nick.is_empty() {
+            return Some(format!("@{nick}"));
+        }
+        None
+    }
+
+    pub fn normalized_handle(&self) -> String {
+        let n = self.nick.trim().trim_start_matches('@');
+        if n.is_empty() {
+            String::new()
+        } else {
+            format!("@{n}")
+        }
+    }
+
+    pub fn is_verified_or_official(&self) -> bool {
+        self.ex_info.peer_identity >= 1
+    }
+
+    pub fn is_effectively_bot(&self) -> bool {
+        self.is_bot || self.has_bot_ex_info || self.ex_info.ex_peer_type == 4
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -688,8 +745,10 @@ pub struct DecodedDialog {
     pub peer_id: i32,
     pub access_hash: i64,
     pub unread_count: i32,
+    pub sender_uid: i32,
     pub date: i64,
     pub last_text: String,
+    pub ex_info: DecodedExInfo,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -914,7 +973,59 @@ fn decode_message_content(msg_bytes: &[u8]) -> (String, Option<DecodedMedia>) {
     ("[پیام]".to_string(), None)
 }
 
-fn decode_user(bytes: &[u8]) -> DecodedEntity {
+fn decode_bool_value(bytes: &[u8]) -> Option<bool> {
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if f == 1 {
+            if let ProtoField::Varint(n) = v {
+                return Some(n != 0);
+            }
+        }
+    }
+    None
+}
+
+fn decode_ex_info(bytes: &[u8]) -> DecodedExInfo {
+    let mut out = DecodedExInfo::default();
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (1, ProtoField::Varint(t)) => out.ex_peer_type = t as i32,
+            (2, ProtoField::Varint(id)) => out.peer_identity = id as i32,
+            (3, ProtoField::Bytes(b)) => out.peer_category = decode_string_value(b),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn decode_avatar(bytes: &[u8]) -> Option<DecodedAvatarLoc> {
+    let mut small = None;
+    let mut large = None;
+    let mut full = None;
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if let ProtoField::Bytes(img_b) = v {
+            let (id, hash, sv, _, _, _) = decode_image_location(img_b);
+            if id != 0 {
+                let loc = DecodedAvatarLoc {
+                    file_id: id,
+                    access_hash: hash,
+                    storage_version: sv,
+                };
+                match f {
+                    1 => small = Some(loc),
+                    2 => large = Some(loc),
+                    3 => full = Some(loc),
+                    _ => {}
+                }
+            }
+        }
+    }
+    small.or(large).or(full)
+}
+
+pub fn decode_user(bytes: &[u8]) -> DecodedEntity {
     let mut e = DecodedEntity::default();
     let mut r = ProtoReader::new(bytes);
     while let Ok(Some((f, v))) = r.next_field() {
@@ -922,19 +1033,34 @@ fn decode_user(bytes: &[u8]) -> DecodedEntity {
             (1, ProtoField::Varint(id)) => e.id = id as i32,
             (2, ProtoField::Varint(h)) => e.access_hash = h as i64,
             (3, ProtoField::Bytes(b)) => e.title = String::from_utf8_lossy(b).to_string(),
+            (4, ProtoField::Bytes(b)) => e.local_name = decode_string_value(b),
+            (6, ProtoField::Bytes(b)) => e.avatar = decode_avatar(b),
             (7, ProtoField::Bytes(b)) => {
-                let mut br = ProtoReader::new(b);
-                if let Ok(Some((1, ProtoField::Varint(bv)))) = br.next_field() {
-                    e.is_bot = bv != 0;
+                if let Some(bv) = decode_bool_value(b) {
+                    e.is_bot = bv;
                 }
             }
+            (9, ProtoField::Bytes(b)) => {
+                let nick = decode_string_value(b);
+                if !nick.is_empty() {
+                    e.nick = nick;
+                }
+            }
+            (16, ProtoField::Bytes(b)) => {
+                if let Some(bv) = decode_bool_value(b) {
+                    e.is_deleted = bv;
+                }
+            }
+            (18, ProtoField::Varint(p)) => e.puppeteer = p as i32,
+            (20, ProtoField::Bytes(b)) => e.ex_info = decode_ex_info(b),
+            (21, ProtoField::Bytes(_)) => e.has_bot_ex_info = true,
             _ => {}
         }
     }
     e
 }
 
-fn decode_group(bytes: &[u8]) -> DecodedEntity {
+pub fn decode_group(bytes: &[u8]) -> DecodedEntity {
     let mut e = DecodedEntity::default();
     let mut r = ProtoReader::new(bytes);
     while let Ok(Some((f, v))) = r.next_field() {
@@ -942,11 +1068,47 @@ fn decode_group(bytes: &[u8]) -> DecodedEntity {
             (1, ProtoField::Varint(id)) => e.id = id as i32,
             (2, ProtoField::Varint(h)) => e.access_hash = h as i64,
             (3, ProtoField::Bytes(b)) => e.title = String::from_utf8_lossy(b).to_string(),
+            (4, ProtoField::Bytes(b)) => e.avatar = decode_avatar(b),
             (15, ProtoField::Varint(gt)) => e.group_type = gt as i32,
+            (17, ProtoField::Bytes(b)) => e.nick = decode_string_value(b),
+            (20, ProtoField::Bytes(b)) => e.members_count = decode_int32_value(b),
+            (37, ProtoField::Bytes(b)) => e.ex_info = decode_ex_info(b),
             _ => {}
         }
     }
     e
+}
+
+pub fn decode_load_users_response(bytes: &[u8]) -> Vec<DecodedEntity> {
+    let mut users = Vec::new();
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if f == 1 {
+            if let ProtoField::Bytes(ub) = v {
+                let u = decode_user(ub);
+                if u.id != 0 {
+                    users.push(u);
+                }
+            }
+        }
+    }
+    users
+}
+
+pub fn decode_load_groups_response(bytes: &[u8]) -> Vec<DecodedEntity> {
+    let mut groups = Vec::new();
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if f == 1 {
+            if let ProtoField::Bytes(gb) = v {
+                let g = decode_group(gb);
+                if g.id != 0 {
+                    groups.push(g);
+                }
+            }
+        }
+    }
+    groups
 }
 
 pub struct DecodedDialogsResponse {
@@ -987,7 +1149,20 @@ pub fn decode_load_dialogs_response(bytes: &[u8]) -> DecodedDialogsResponse {
                             }
                         }
                         (2, ProtoField::Varint(u)) => d.unread_count = u as i32,
+                        (4, ProtoField::Varint(su)) => d.sender_uid = su as i32,
                         (6, ProtoField::Varint(dt)) => d.date = dt as i64,
+                        (13, ProtoField::Bytes(eb)) => d.ex_info = decode_ex_info(eb),
+                        (19, ProtoField::Bytes(epb)) => {
+                            let mut epr = ProtoReader::new(epb);
+                            while let Ok(Some((ef, ev))) = epr.next_field() {
+                                match (ef, ev) {
+                                    (1, ProtoField::Varint(t)) if d.peer_type == 0 => d.peer_type = t as i32,
+                                    (2, ProtoField::Varint(id)) if d.peer_id == 0 => d.peer_id = id as i32,
+                                    (3, ProtoField::Varint(h)) if d.access_hash == 0 => d.access_hash = h as i64,
+                                    _ => {}
+                                }
+                            }
+                        }
                         (7, ProtoField::Bytes(mb)) => {
                             let (txt, media) = decode_message_content(mb);
                             d.last_text = if !txt.is_empty() {
@@ -1182,5 +1357,85 @@ mod tests {
         assert_eq!(dm.access_hash, 11223344);
         assert_eq!(dm.kind, "photo");
         assert_eq!(dm.width, Some(1280));
+    }
+
+    #[test]
+    fn user_and_group_extract_avatar_names_and_ex_info() {
+        // FileLocation { 1: fileId, 2: accessHash }
+        let mut floc = ProtoWriter::new();
+        floc.write_int64(1, 55667788);
+        floc.write_int64(2, 99887766);
+
+        let mut img = ProtoWriter::new();
+        img.write_bytes(1, &floc.into_bytes());
+
+        let mut avatar = ProtoWriter::new();
+        avatar.write_bytes(1, &img.into_bytes()); // smallImage
+
+        let mut local_name = ProtoWriter::new();
+        local_name.write_string(1, "علی رضایی");
+
+        let mut nick = ProtoWriter::new();
+        nick.write_string(1, "alireza_dev");
+
+        let mut is_bot = ProtoWriter::new();
+        is_bot.write_bool(1, true);
+
+        let mut ex_info = ProtoWriter::new();
+        ex_info.write_int32(1, 4); // EXPEERTYPE_BOT
+        ex_info.write_int32(2, 1); // PEERIDENTITY_VERIFIED
+
+        let mut user = ProtoWriter::new();
+        user.write_int32(1, 535433);
+        user.write_int64(2, 123456789);
+        user.write_string(3, ""); // empty public name -> local_name should win
+        user.write_bytes(4, &local_name.into_bytes());
+        user.write_bytes(6, &avatar.into_bytes());
+        user.write_bytes(7, &is_bot.into_bytes());
+        user.write_bytes(9, &nick.into_bytes());
+        user.write_bytes(20, &ex_info.into_bytes());
+
+        let decoded_u = decode_user(&user.into_bytes());
+        assert_eq!(decoded_u.id, 535433);
+        assert_eq!(decoded_u.best_display_name().as_deref(), Some("علی رضایی"));
+        assert_eq!(decoded_u.normalized_handle(), "@alireza_dev");
+        assert!(decoded_u.is_effectively_bot());
+        assert!(decoded_u.is_verified_or_official());
+        let av = decoded_u.avatar.expect("user avatar should decode");
+        assert_eq!(av.file_id, 55667788);
+        assert_eq!(av.access_hash, 99887766);
+
+        // Channel Group with avatar + exInfo
+        let mut g_floc = ProtoWriter::new();
+        g_floc.write_int64(1, 777111);
+        g_floc.write_int64(2, 222333);
+        let mut g_img = ProtoWriter::new();
+        g_img.write_bytes(1, &g_floc.into_bytes());
+        let mut g_av = ProtoWriter::new();
+        g_av.write_bytes(2, &g_img.into_bytes()); // largeImage fallback
+        let mut g_ex = ProtoWriter::new();
+        g_ex.write_int32(1, 3); // EXPEERTYPE_CHANNEL
+        g_ex.write_int32(2, 2); // PEERIDENTITY_LEGAL
+        let mut g_nick = ProtoWriter::new();
+        g_nick.write_string(1, "bale_news");
+
+        let mut grp = ProtoWriter::new();
+        grp.write_int32(1, 9001);
+        grp.write_int64(2, 444555);
+        grp.write_string(3, "کانال رسمی بله");
+        grp.write_bytes(4, &g_av.into_bytes());
+        grp.write_int32(15, 1); // GROUPTYPE_CHANNEL
+        grp.write_bytes(17, &g_nick.into_bytes());
+        grp.write_int32_value(20, 425000);
+        grp.write_bytes(37, &g_ex.into_bytes());
+
+        let decoded_g = decode_group(&grp.into_bytes());
+        assert_eq!(decoded_g.title, "کانال رسمی بله");
+        assert_eq!(decoded_g.group_type, 1);
+        assert_eq!(decoded_g.members_count, Some(425000));
+        assert_eq!(decoded_g.normalized_handle(), "@bale_news");
+        assert!(decoded_g.is_verified_or_official());
+        let gav = decoded_g.avatar.expect("group avatar should decode");
+        assert_eq!(gav.file_id, 777111);
     }
 }
