@@ -49,6 +49,10 @@ pub fn run() {
             commands::send_bale_file,
             commands::send_chat_message,
             commands::toggle_reaction,
+            commands::edit_chat_message,
+            commands::delete_chat_message,
+            commands::toggle_chat_pin,
+            commands::forward_chat_message,
             commands::save_theme_pref,
             commands::wipe_local_data,
         ])
