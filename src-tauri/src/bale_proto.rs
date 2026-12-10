@@ -858,10 +858,7 @@ fn decode_media_struct(bytes: &[u8]) -> (String, DecodedMedia) {
                 }
             }
             (8, ProtoField::Bytes(cap_b)) => {
-                let mut cr = ProtoReader::new(cap_b);
-                if let Ok(Some((1, ProtoField::Bytes(b)))) = cr.next_field() {
-                    caption = String::from_utf8_lossy(b).to_string();
-                }
+                caption = decode_text_message(cap_b);
             }
             (11, ProtoField::Bytes(sv_b)) => {
                 m.storage_version = decode_int32_value(sv_b);
@@ -879,6 +876,8 @@ fn decode_media_struct(bytes: &[u8]) -> (String, DecodedMedia) {
             m.kind = "video".to_string();
         } else if lower_mime.starts_with("audio/") || lower_name.ends_with(".ogg") || lower_name.ends_with(".mp3") {
             m.kind = "audio".to_string();
+        } else if m.file_name.is_empty() {
+            m.file_name = "فایل ضمیمه".to_string();
         }
     }
 
@@ -922,55 +921,655 @@ fn decode_sticker_struct(bytes: &[u8], animated: bool) -> DecodedMedia {
     m
 }
 
-fn decode_message_content(msg_bytes: &[u8]) -> (String, Option<DecodedMedia>) {
-    let mut r = ProtoReader::new(msg_bytes);
+fn media_kind_summary(m: &DecodedMedia) -> String {
+    match m.kind.as_str() {
+        "photo" => "📷 تصویر".to_string(),
+        "video" => "🎬 ویدیو".to_string(),
+        "voice" => "🎤 پیام صوتی".to_string(),
+        "audio" => "🎵 فایل صوتی".to_string(),
+        "gif" => "🎞️ گیف".to_string(),
+        "sticker" => "🎨 استیکر".to_string(),
+        _ => {
+            if m.file_name.trim().is_empty() {
+                "📎 فایل ضمیمه".to_string()
+            } else {
+                format!("📎 {}", m.file_name)
+            }
+        }
+    }
+}
+
+fn decode_text_message(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    let mut ext_text = String::new();
+    let mut r = ProtoReader::new(bytes);
     while let Ok(Some((f, v))) = r.next_field() {
         match (f, v) {
-            (15, ProtoField::Bytes(tm)) | (30, ProtoField::Bytes(tm)) => {
-                let mut tr = ProtoReader::new(tm);
-                while let Ok(Some((tf, tv))) = tr.next_field() {
-                    if tf == 1 {
-                        if let ProtoField::Bytes(b) = tv {
-                            return (String::from_utf8_lossy(b).to_string(), None);
+            (1, ProtoField::Bytes(b)) => {
+                let s = String::from_utf8_lossy(b).to_string();
+                if !s.is_empty() {
+                    text = s;
+                }
+            }
+            (3, ProtoField::Bytes(ext_b)) => {
+                let mut er = ProtoReader::new(ext_b);
+                while let Ok(Some((ef, ev))) = er.next_field() {
+                    if let ProtoField::Bytes(sub) = ev {
+                        match ef {
+                            2 => {
+                                // TextExMarkdown { 2: markdown }
+                                let mut mr = ProtoReader::new(sub);
+                                while let Ok(Some((mf, mv))) = mr.next_field() {
+                                    if mf == 2 {
+                                        if let ProtoField::Bytes(mb) = mv {
+                                            let s = String::from_utf8_lossy(mb).to_string();
+                                            if !s.is_empty() && ext_text.is_empty() {
+                                                ext_text = s;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            3 => {
+                                // TextModernMessage { 1: StringValue(text) }
+                                let mut mr = ProtoReader::new(sub);
+                                while let Ok(Some((mf, mv))) = mr.next_field() {
+                                    if mf == 1 {
+                                        if let ProtoField::Bytes(tb) = mv {
+                                            let s = decode_string_value(tb);
+                                            if !s.is_empty() {
+                                                ext_text = s;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            1 => {
+                                // TextCommand { 1: command }
+                                let mut cr = ProtoReader::new(sub);
+                                while let Ok(Some((cf, cv))) = cr.next_field() {
+                                    if cf == 1 {
+                                        if let ProtoField::Bytes(cb) = cv {
+                                            let s = String::from_utf8_lossy(cb).to_string();
+                                            if !s.is_empty() && ext_text.is_empty() {
+                                                ext_text = s;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
             }
+            _ => {}
+        }
+    }
+    if !text.is_empty() {
+        text
+    } else {
+        ext_text
+    }
+}
+
+fn decode_service_message(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    let mut ext_desc = String::new();
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (1, ProtoField::Bytes(b)) => {
+                text = String::from_utf8_lossy(b).trim().to_string();
+            }
+            (2, ProtoField::Bytes(ext_b)) => {
+                let mut er = ProtoReader::new(ext_b);
+                while let Ok(Some((ef, ev))) = er.next_field() {
+                    ext_desc = match (ef, ev) {
+                        (1, _) => "گروه بدون مدیر شد".to_string(),
+                        (2, _) => "توضیحات گفتگو به‌روزرسانی شد".to_string(),
+                        (3, _) => "تصویر پروفایل تغییر کرد".to_string(),
+                        (4, _) => "نام کاربری گفتگو تغییر کرد".to_string(),
+                        (5, ProtoField::Bytes(tb)) => {
+                            let mut tr = ProtoReader::new(tb);
+                            let mut new_title = String::new();
+                            if let Ok(Some((1, ProtoField::Bytes(b)))) = tr.next_field() {
+                                new_title = String::from_utf8_lossy(b).to_string();
+                            }
+                            if new_title.is_empty() {
+                                "نام گفتگو تغییر کرد".to_string()
+                            } else {
+                                format!("نام گفتگو به «{new_title}» تغییر کرد")
+                            }
+                        }
+                        (6, _) => "موضوع گفتگو تغییر کرد".to_string(),
+                        (7, _) => "گفتگو بایگانی شد".to_string(),
+                        (8, _) => "گفتگو از بایگانی خارج شد".to_string(),
+                        (9, _) => "به پیام‌رسان بله پیوست".to_string(),
+                        (10, _) => "گروه ایجاد شد".to_string(),
+                        (11, _) => "📞 تماس صوتی یا تصویری".to_string(),
+                        (12, _) => "📵 تماس بی‌پاسخ".to_string(),
+                        (13, _) => "👤 عضو جدید به گروه اضافه شد".to_string(),
+                        (14, _) => "👤 با لینک دعوت عضو گروه شد".to_string(),
+                        (15, _) => "👤 کاربر از گروه حذف شد".to_string(),
+                        (16, _) => "👤 گروه را ترک کرد".to_string(),
+                        (17, _) | (18, _) => "🎁 پاکت هدیه باز شد".to_string(),
+                        (19, _) => "👋 خوش‌آمدید".to_string(),
+                        (20, _) => "📞 تماس گروهی آغاز شد".to_string(),
+                        (21, _) => "📞 تماس گروهی پایان یافت".to_string(),
+                        (23, _) => "📱 داده مینی‌اپ ارسال شد".to_string(),
+                        (26, _) | (27, _) | (28, _) | (29, _) => "💬 به‌روزرسانی موضوع گروه".to_string(),
+                        _ => "رویداد گفتگو".to_string(),
+                    };
+                    if !ext_desc.is_empty() {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !text.is_empty() {
+        text
+    } else if !ext_desc.is_empty() {
+        ext_desc
+    } else {
+        "رویداد گفتگو".to_string()
+    }
+}
+
+fn collect_inline_keyboard_buttons(markup_bytes: &[u8], out: &mut Vec<String>) {
+    // InlineKeyboardMarkup { 1: repeated InlineListList { 1: repeated InlineBtn { 1: text } } }
+    let mut r = ProtoReader::new(markup_bytes);
+    while let Ok(Some((rf, rv))) = r.next_field() {
+        if rf == 1 {
+            if let ProtoField::Bytes(row_b) = rv {
+                let mut rr = ProtoReader::new(row_b);
+                while let Ok(Some((rrf, rrv))) = rr.next_field() {
+                    if rrf == 1 {
+                        if let ProtoField::Bytes(btn_b) = rrv {
+                            let mut br = ProtoReader::new(btn_b);
+                            while let Ok(Some((bf, bv))) = br.next_field() {
+                                if bf == 1 {
+                                    if let ProtoField::Bytes(tb) = bv {
+                                        let lbl = String::from_utf8_lossy(tb).trim().to_string();
+                                        if !lbl.is_empty() && !out.contains(&lbl) && out.len() < 8 {
+                                            out.push(lbl);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn decode_template_message(bytes: &[u8]) -> (String, Option<DecodedMedia>) {
+    let mut inner_text = String::new();
+    let mut inner_media: Option<DecodedMedia> = None;
+    let mut buttons: Vec<String> = Vec::new();
+
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (1, ProtoField::Bytes(gm)) => {
+                let (txt, media, is_empty) = decode_message_content_detailed(gm);
+                if !is_empty {
+                    inner_text = txt;
+                }
+                inner_media = media;
+            }
+            (3, ProtoField::Bytes(btn_b)) => {
+                // Btn { 1: text }
+                let mut br = ProtoReader::new(btn_b);
+                while let Ok(Some((bf, bv))) = br.next_field() {
+                    if bf == 1 {
+                        if let ProtoField::Bytes(tb) = bv {
+                            let lbl = String::from_utf8_lossy(tb).trim().to_string();
+                            if !lbl.is_empty() && !buttons.contains(&lbl) && buttons.len() < 8 {
+                                buttons.push(lbl);
+                            }
+                        }
+                    }
+                }
+            }
+            (5, ProtoField::Bytes(kb)) | (6, ProtoField::Bytes(kb)) => {
+                collect_inline_keyboard_buttons(kb, &mut buttons);
+            }
+            _ => {}
+        }
+    }
+
+    let combined = if buttons.is_empty() {
+        inner_text
+    } else if inner_text.is_empty() {
+        format!("🔘 {}", buttons.join(" | "))
+    } else {
+        format!("{inner_text}\n🔘 {}", buttons.join(" | "))
+    };
+    (combined, inner_media)
+}
+
+fn decode_bank_message(bytes: &[u8]) -> (String, Option<DecodedMedia>) {
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if f != 1 {
+            continue;
+        }
+        let ProtoField::Bytes(ex_b) = v else { continue };
+        let mut er = ProtoReader::new(ex_b);
+        while let Ok(Some((ef, ev))) = er.next_field() {
+            if let ProtoField::Bytes(sub) = ev {
+                match ef {
+                    1 => {
+                        // BankMoneyTransfer { 3: val, 6: StringValue(description) }
+                        let mut amount = 0i64;
+                        let mut desc = String::new();
+                        let mut mr = ProtoReader::new(sub);
+                        while let Ok(Some((mf, mv))) = mr.next_field() {
+                            match (mf, mv) {
+                                (3, ProtoField::Varint(n)) => amount = n as i64,
+                                (6, ProtoField::Bytes(db)) => desc = decode_string_value(db),
+                                _ => {}
+                            }
+                        }
+                        let mut out = if amount > 0 {
+                            format!("💳 انتقال وجه: {amount} ریال")
+                        } else {
+                            "💳 کارت به کارت / انتقال وجه بانکی".to_string()
+                        };
+                        if !desc.is_empty() {
+                            out.push_str(&format!(" — {desc}"));
+                        }
+                        return (out, None);
+                    }
+                    2 => return ("💳 اعلام موجودی حساب بانکی".to_string(), None),
+                    3 => {
+                        // BankTransaction { 1: repeated { 2: name, 5: amountWithSign, 8: comment } }
+                        let mut tr = ProtoReader::new(sub);
+                        while let Ok(Some((tf, tv))) = tr.next_field() {
+                            if tf != 1 {
+                                continue;
+                            }
+                            let ProtoField::Bytes(txb) = tv else { continue };
+                            let mut txr = ProtoReader::new(txb);
+                            let (mut name, mut amt, mut cmt) = (String::new(), String::new(), String::new());
+                            while let Ok(Some((f2, v2))) = txr.next_field() {
+                                if let ProtoField::Bytes(b) = v2 {
+                                    match f2 {
+                                        2 => name = String::from_utf8_lossy(b).to_string(),
+                                        5 => amt = String::from_utf8_lossy(b).to_string(),
+                                        8 => cmt = String::from_utf8_lossy(b).to_string(),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            let summary = [name, amt, cmt]
+                                .into_iter()
+                                .filter(|s| !s.trim().is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" • ");
+                            if !summary.is_empty() {
+                                return (format!("💳 تراکنش بانکی: {summary}"), None);
+                            }
+                        }
+                        return ("💳 صورت‌حساب / تراکنش بانکی".to_string(), None);
+                    }
+                    4 => return ("🧾 رسید بانکی".to_string(), None),
+                    5 | 6 => {
+                        // DeprecatedReceipt / DeprecatedReceiptMessage { 1: originalMessage }
+                        let mut dr = ProtoReader::new(sub);
+                        while let Ok(Some((df, dv))) = dr.next_field() {
+                            if df == 1 {
+                                if let ProtoField::Bytes(orig) = dv {
+                                    let (t, m, e) = decode_message_content_detailed(orig);
+                                    if !e && (!t.is_empty() || m.is_some()) {
+                                        return (t, m);
+                                    }
+                                }
+                            }
+                        }
+                        return ("🧾 رسید تراکنش بانکی".to_string(), None);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    ("💳 پیام بانکی بله".to_string(), None)
+}
+
+fn decode_poll_message(bytes: &[u8]) -> String {
+    let mut question = String::new();
+    let mut options: Vec<String> = Vec::new();
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (1, ProtoField::Bytes(qb)) => question = String::from_utf8_lossy(qb).trim().to_string(),
+            (2, ProtoField::Bytes(ob)) => {
+                // PollOption { 1: id, 2: text }
+                let mut or = ProtoReader::new(ob);
+                while let Ok(Some((of, ov))) = or.next_field() {
+                    if of == 2 {
+                        if let ProtoField::Bytes(tb) = ov {
+                            let opt = String::from_utf8_lossy(tb).trim().to_string();
+                            if !opt.is_empty() {
+                                options.push(opt);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = if question.is_empty() {
+        "📊 نظرسنجی".to_string()
+    } else {
+        format!("📊 نظرسنجی: {question}")
+    };
+    for opt in options.iter().take(6) {
+        out.push_str(&format!("\n▫️ {opt}"));
+    }
+    out
+}
+
+fn decode_json_message(bytes: &[u8]) -> String {
+    let mut raw = String::new();
+    let mut r = ProtoReader::new(bytes);
+    if let Ok(Some((1, ProtoField::Bytes(b)))) = r.next_field() {
+        raw = String::from_utf8_lossy(b).to_string();
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+        let dtype = val
+            .get("dataType")
+            .or_else(|| val.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if dtype.contains("location") {
+            return "📍 موقعیت مکانی".to_string();
+        }
+        if dtype.contains("contact") {
+            let name = val
+                .pointer("/data/name")
+                .or_else(|| val.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("مخاطب");
+            return format!("👤 مخاطب اشتراک‌گذاری‌شده: {name}");
+        }
+        for ptr in ["/data/text", "/data/title", "/data/caption", "/text", "/title", "/caption", "/message", "/body"] {
+            if let Some(s) = val.pointer(ptr).and_then(|v| v.as_str()) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+    }
+    "🧩 کارت تعاملی بله".to_string()
+}
+
+fn decode_gift_packet(bytes: &[u8], is_gold: bool) -> String {
+    let mut amount = 0i64;
+    let mut note = String::new();
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (is_gold, f, v) {
+            (false, 2, ProtoField::Varint(n)) => amount = n as i64,
+            (false, 5, ProtoField::Bytes(b)) => note = decode_string_value(b),
+            (true, 2, ProtoField::Varint(n)) => amount = n as i64,
+            (true, 4, ProtoField::Bytes(b)) => note = String::from_utf8_lossy(b).trim().to_string(),
+            _ => {}
+        }
+    }
+    let prefix = if is_gold { "🪙 پاکت هدیه طلا" } else { "🎁 پاکت هدیه" };
+    match (note.is_empty(), amount > 0) {
+        (false, _) => format!("{prefix}: {note}"),
+        (true, true) => format!("{prefix} ({amount})"),
+        (true, false) => prefix.to_string(),
+    }
+}
+
+fn decode_crowd_funding(bytes: &[u8]) -> (String, Option<DecodedMedia>) {
+    let mut title = String::new();
+    let mut desc = String::new();
+    let mut media = None;
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (4, ProtoField::Bytes(b)) => title = String::from_utf8_lossy(b).trim().to_string(),
+            (5, ProtoField::Bytes(b)) => desc = String::from_utf8_lossy(b).trim().to_string(),
+            (8, ProtoField::Bytes(pb)) => {
+                let (_, m) = decode_media_struct(pb);
+                if m.file_id != 0 {
+                    media = Some(m);
+                }
+            }
+            _ => {}
+        }
+    }
+    let body = match (title.is_empty(), desc.is_empty()) {
+        (false, false) => format!("🤝 {title}\n{desc}"),
+        (false, true) => format!("🤝 {title}"),
+        (true, false) => format!("🤝 {desc}"),
+        (true, true) => "🤝 پویش جمع‌آوری وجه".to_string(),
+    };
+    (body, media)
+}
+
+fn decode_message_content_detailed(msg_bytes: &[u8]) -> (String, Option<DecodedMedia>, bool) {
+    let mut saw_any_field = false;
+    let mut r = ProtoReader::new(msg_bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        saw_any_field = true;
+        match (f, v) {
+            (1, ProtoField::Bytes(bb)) => {
+                let (txt, media) = decode_bank_message(bb);
+                return (txt, media, false);
+            }
+            (2, ProtoField::Bytes(bb)) => {
+                let mut tag = String::new();
+                let mut br = ProtoReader::new(bb);
+                if let Ok(Some((1, ProtoField::Bytes(tb)))) = br.next_field() {
+                    tag = String::from_utf8_lossy(tb).trim().to_string();
+                }
+                let msg = if tag.is_empty() {
+                    "📦 پیام سیستمی".to_string()
+                } else {
+                    format!("📦 داده سیستم ({tag})")
+                };
+                return (msg, None, false);
+            }
+            (3, ProtoField::Bytes(_)) => return ("[پیام حذف‌شده]".to_string(), None, false),
             (4, ProtoField::Bytes(mb)) => {
                 let (caption, media) = decode_media_struct(mb);
                 let fallback = if caption.is_empty() {
                     match media.kind.as_str() {
-                        "photo" => String::new(),
-                        "video" => String::new(),
-                        "voice" => String::new(),
-                        "audio" => String::new(),
+                        "photo" | "video" | "voice" | "audio" | "gif" => String::new(),
                         _ => media.file_name.clone(),
                     }
                 } else {
                     caption
                 };
-                return (fallback, Some(media));
+                return (fallback, Some(media), false);
             }
+            (5, ProtoField::Bytes(_)) => return (String::new(), None, true),
+            (7, ProtoField::Bytes(jb)) => return (decode_json_message(jb), None, false),
+            (8, ProtoField::Bytes(_)) => return ("🔒 پیام رمزنگاری‌شده".to_string(), None, false),
+            (9, ProtoField::Bytes(ob)) => {
+                let mut or = ProtoReader::new(ob);
+                if let Ok(Some((1, ProtoField::Bytes(ext)))) = or.next_field() {
+                    let mut er = ProtoReader::new(ext);
+                    if let Ok(Some((kind, _))) = er.next_field() {
+                        let txt = match kind {
+                            1 => "🧾 سفارش پرداخت قبض",
+                            2 => "🔋 سفارش خرید شارژ",
+                            3 => "💳 سفارش خدمات پرداخت",
+                            _ => "🧾 سفارش بانکی",
+                        };
+                        return (txt.to_string(), None, false);
+                    }
+                }
+                return ("🧾 سفارش بانکی".to_string(), None, false);
+            }
+            (10, ProtoField::Bytes(pb)) => {
+                let mut pr = ProtoReader::new(pb);
+                let mut amt = 0i64;
+                while let Ok(Some((pf, pv))) = pr.next_field() {
+                    match (pf, pv) {
+                        (1, ProtoField::Bytes(inner)) => {
+                            let (t, m, e) = decode_message_content_detailed(inner);
+                            if !e && (!t.is_empty() || m.is_some()) {
+                                return (t, m, false);
+                            }
+                        }
+                        (3, ProtoField::Varint(n)) => amt = n as i64,
+                        _ => {}
+                    }
+                }
+                let txt = if amt > 0 {
+                    format!("💳 درخواست پرداخت ({amt} ریال)")
+                } else {
+                    "💳 پیام خرید و پرداخت".to_string()
+                };
+                return (txt, None, false);
+            }
+            (11, ProtoField::Bytes(sb)) => return (decode_service_message(sb), None, false),
             (12, ProtoField::Bytes(sb)) => {
                 let m = decode_sticker_struct(sb, false);
-                return (String::new(), Some(m));
+                return (String::new(), Some(m), false);
+            }
+            (13, ProtoField::Bytes(tb)) => {
+                let (txt, media) = decode_template_message(tb);
+                let safe = if txt.is_empty() && media.is_none() {
+                    "🔘 پیام تعاملی ربات".to_string()
+                } else {
+                    txt
+                };
+                return (safe, media, false);
+            }
+            (14, ProtoField::Bytes(rb)) => {
+                let mut rr = ProtoReader::new(rb);
+                let mut tmr = String::new();
+                while let Ok(Some((rf, rv))) = rr.next_field() {
+                    match (rf, rv) {
+                        (1, ProtoField::Bytes(b)) => tmr = String::from_utf8_lossy(b).trim().to_string(),
+                        (3, ProtoField::Bytes(inner)) if tmr.is_empty() => {
+                            let (t, m, e) = decode_message_content_detailed(inner);
+                            if !e && (!t.is_empty() || m.is_some()) {
+                                return (t, m, false);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let txt = if tmr.is_empty() { "🔘 پاسخ دکمه".to_string() } else { tmr };
+                return (txt, None, false);
+            }
+            (15, ProtoField::Bytes(tm)) | (30, ProtoField::Bytes(tm)) => {
+                let txt = decode_text_message(tm);
+                if !txt.is_empty() {
+                    return (txt, None, false);
+                }
+            }
+            (16, ProtoField::Bytes(_)) => return ("⚠️ پیام پشتیبانی‌نشده".to_string(), None, false),
+            (17, ProtoField::Bytes(gb)) => return (decode_gift_packet(gb, false), None, false),
+            (18, ProtoField::Bytes(pb)) | (19, ProtoField::Bytes(pb)) => {
+                let mut pr = ProtoReader::new(pb);
+                let mut preview: Option<(String, Option<DecodedMedia>)> = None;
+                while let Ok(Some((pf, pv))) = pr.next_field() {
+                    if let ProtoField::Bytes(inner) = pv {
+                        if pf == 3 {
+                            let (t, m, e) = decode_message_content_detailed(inner);
+                            if !e && (!t.is_empty() || m.is_some()) {
+                                return (t, m, false);
+                            }
+                        } else if pf == 4 && preview.is_none() {
+                            let (t, m, e) = decode_message_content_detailed(inner);
+                            if !e && (!t.is_empty() || m.is_some()) {
+                                preview = Some((t, m));
+                            }
+                        }
+                    }
+                }
+                if let Some((t, m)) = preview {
+                    return (t, m, false);
+                }
+                return ("⭐ پیام ویژه بله".to_string(), None, false);
+            }
+            (20, ProtoField::Bytes(pb)) => {
+                let mut pr = ProtoReader::new(pb);
+                if let Ok(Some((1, ProtoField::Bytes(inner)))) = pr.next_field() {
+                    let (t, m, e) = decode_message_content_detailed(inner);
+                    if !e && (!t.is_empty() || m.is_some()) {
+                        return (t, m, false);
+                    }
+                }
+                return ("⭐ محتوای خریداری‌شده ویژه".to_string(), None, false);
+            }
+            (21, ProtoField::Bytes(_)) => return ("📢 پیام تبلیغاتی".to_string(), None, false),
+            (23, ProtoField::Bytes(cb)) => {
+                let (txt, media) = decode_crowd_funding(cb);
+                return (txt, media, false);
             }
             (24, ProtoField::Bytes(sb)) => {
                 let m = decode_sticker_struct(sb, true);
-                return ("[استیکر متحرک]".to_string(), Some(m));
+                return ("[استیکر متحرک]".to_string(), Some(m), false);
             }
-            (27, ProtoField::Bytes(pb)) => {
+            (25, ProtoField::Bytes(_)) => return ("🚫 پیام مسدودشده".to_string(), None, false),
+            (26, ProtoField::Bytes(lb)) => {
+                let mut lr = ProtoReader::new(lb);
+                let mut media = None;
+                let mut link = String::new();
+                while let Ok(Some((lf, lv))) = lr.next_field() {
+                    match (lf, lv) {
+                        (1, ProtoField::Bytes(b)) => link = String::from_utf8_lossy(b).to_string(),
+                        (4, ProtoField::Bytes(mb)) => {
+                            let (_, m) = decode_media_struct(mb);
+                            if m.file_id != 0 {
+                                media = Some(m);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let txt = if link.is_empty() {
+                    "🔴 پخش زنده".to_string()
+                } else {
+                    format!("🔴 پخش زنده\n{link}")
+                };
+                return (txt, media, false);
+            }
+            (27, ProtoField::Bytes(pb)) | (31, ProtoField::Bytes(pb)) => {
                 let mut pr = ProtoReader::new(pb);
                 if let Ok(Some((1, ProtoField::Bytes(inner)))) = pr.next_field() {
-                    return decode_message_content(inner);
+                    return decode_message_content_detailed(inner);
                 }
             }
-            (11, ProtoField::Bytes(_)) => return ("[رویداد گفتگو]".to_string(), None),
-            (3, ProtoField::Bytes(_)) => return ("[پیام حذف‌شده]".to_string(), None),
+            (28, ProtoField::Bytes(gb)) => return (decode_gift_packet(gb, true), None, false),
+            (29, ProtoField::Bytes(pb)) => return (decode_poll_message(pb), None, false),
+            (100, ProtoField::Bytes(_)) => return ("⭕ استوری".to_string(), None, false),
             _ => {}
         }
     }
-    ("[پیام]".to_string(), None)
+    if !saw_any_field {
+        (String::new(), None, true)
+    } else {
+        ("💬 پیام پشتیبانی‌نشده".to_string(), None, false)
+    }
+}
+
+fn decode_message_content(msg_bytes: &[u8]) -> (String, Option<DecodedMedia>) {
+    let (txt, media, is_empty) = decode_message_content_detailed(msg_bytes);
+    if is_empty {
+        ("پیام خالی".to_string(), None)
+    } else {
+        (txt, media)
+    }
 }
 
 fn decode_bool_value(bytes: &[u8]) -> Option<bool> {
@@ -1134,6 +1733,8 @@ pub fn decode_load_dialogs_response(bytes: &[u8]) -> DecodedDialogsResponse {
             (2, ProtoField::Bytes(b)) => out.users.push(decode_user(b)),
             (3, ProtoField::Bytes(db)) => {
                 let mut d = DecodedDialog::default();
+                let mut msg_was_empty = false;
+                let mut is_forwarded = false;
                 let mut dr = ProtoReader::new(db);
                 while let Ok(Some((df, dv))) = dr.next_field() {
                     match (df, dv) {
@@ -1152,6 +1753,7 @@ pub fn decode_load_dialogs_response(bytes: &[u8]) -> DecodedDialogsResponse {
                         (4, ProtoField::Varint(su)) => d.sender_uid = su as i32,
                         (6, ProtoField::Varint(dt)) => d.date = dt as i64,
                         (13, ProtoField::Bytes(eb)) => d.ex_info = decode_ex_info(eb),
+                        (14, ProtoField::Varint(fw)) => is_forwarded = fw != 0,
                         (19, ProtoField::Bytes(epb)) => {
                             let mut epr = ProtoReader::new(epb);
                             while let Ok(Some((ef, ev))) = epr.next_field() {
@@ -1164,24 +1766,27 @@ pub fn decode_load_dialogs_response(bytes: &[u8]) -> DecodedDialogsResponse {
                             }
                         }
                         (7, ProtoField::Bytes(mb)) => {
-                            let (txt, media) = decode_message_content(mb);
+                            let (txt, media, is_empty) = decode_message_content_detailed(mb);
+                            msg_was_empty = is_empty;
                             d.last_text = if !txt.is_empty() {
                                 txt
                             } else if let Some(m) = media {
-                                match m.kind.as_str() {
-                                    "photo" => "📷 تصویر".to_string(),
-                                    "video" => "🎬 ویدیو".to_string(),
-                                    "voice" => "🎤 پیام صوتی".to_string(),
-                                    "audio" => "🎵 فایل صوتی".to_string(),
-                                    "sticker" => "🎨 استیکر".to_string(),
-                                    _ => format!("📎 {}", m.file_name),
-                                }
+                                media_kind_summary(&m)
+                            } else if is_empty {
+                                String::new()
                             } else {
                                 "پیام".to_string()
                             };
                         }
                         _ => {}
                     }
+                }
+                if msg_was_empty {
+                    d.last_text = if is_forwarded {
+                        "↪ پیام بازنشری".to_string()
+                    } else {
+                        "پیام خالی".to_string()
+                    };
                 }
                 if d.peer_id != 0 {
                     out.dialogs.push(d);
@@ -1229,6 +1834,9 @@ pub fn decode_load_history_response(bytes: &[u8]) -> (Vec<DecodedHistoryMsg>, Ve
         match (f, v) {
             (1, ProtoField::Bytes(hb)) => {
                 let mut hm = DecodedHistoryMsg::default();
+                let mut msg_was_empty = false;
+                let mut quoted_content: Option<(String, Option<DecodedMedia>, bool)> = None;
+                let mut quoted_has_story = false;
                 let mut hr = ProtoReader::new(hb);
                 while let Ok(Some((hf, hv))) = hr.next_field() {
                     match (hf, hv) {
@@ -1236,7 +1844,8 @@ pub fn decode_load_history_response(bytes: &[u8]) -> (Vec<DecodedHistoryMsg>, Ve
                         (2, ProtoField::Varint(rid)) => hm.rid = rid as i64,
                         (3, ProtoField::Varint(dt)) => hm.date = dt as i64,
                         (4, ProtoField::Bytes(mb)) => {
-                            let (txt, media) = decode_message_content(mb);
+                            let (txt, media, is_empty) = decode_message_content_detailed(mb);
+                            msg_was_empty = is_empty;
                             hm.text = txt;
                             hm.media = media;
                         }
@@ -1263,17 +1872,49 @@ pub fn decode_load_history_response(bytes: &[u8]) -> (Vec<DecodedHistoryMsg>, Ve
                         (8, ProtoField::Bytes(qb)) => {
                             let mut qr = ProtoReader::new(qb);
                             while let Ok(Some((qf, qv))) = qr.next_field() {
-                                if qf == 5 {
-                                    if let ProtoField::Bytes(qmb) = qv {
-                                        let (qt, _) = decode_message_content(qmb);
-                                        if !qt.is_empty() {
-                                            hm.reply_to = Some(qt.chars().take(72).collect());
-                                        }
+                                match (qf, qv) {
+                                    (5, ProtoField::Bytes(qmb)) => {
+                                        quoted_content = Some(decode_message_content_detailed(qmb));
                                     }
+                                    (7, ProtoField::Bytes(_)) => {
+                                        quoted_has_story = true;
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
                         _ => {}
+                    }
+                }
+                if msg_was_empty {
+                    if let Some((qt, qm, q_empty)) = quoted_content {
+                        if !q_empty && (!qt.is_empty() || qm.is_some()) {
+                            hm.text = if qt.is_empty() {
+                                String::new()
+                            } else {
+                                format!("↪ {qt}")
+                            };
+                            hm.media = qm;
+                        } else if quoted_has_story {
+                            hm.text = "⭕ پیام از استوری".to_string();
+                        } else {
+                            hm.text = "↪ پیام بازنشری".to_string();
+                        }
+                    } else if quoted_has_story {
+                        hm.text = "⭕ پاسخ به استوری".to_string();
+                    } else {
+                        hm.text = "پیام خالی".to_string();
+                    }
+                } else if let Some((qt, qm, _)) = quoted_content {
+                    let reply_snippet = if !qt.trim().is_empty() {
+                        qt
+                    } else if let Some(m) = qm {
+                        media_kind_summary(&m)
+                    } else {
+                        String::new()
+                    };
+                    if !reply_snippet.is_empty() {
+                        hm.reply_to = Some(reply_snippet.chars().take(72).collect());
                     }
                 }
                 msgs.push(hm);
@@ -1437,5 +2078,98 @@ mod tests {
         assert!(decoded_g.is_verified_or_official());
         let gav = decoded_g.avatar.expect("group avatar should decode");
         assert_eq!(gav.file_id, 777111);
+    }
+
+    #[test]
+    fn decodes_all_bale_message_variants_and_forwards() {
+        // 1. TemplateMessage { 1: generalMessage(TextMessage), 3: btnList }
+        let mut inner_tm = ProtoWriter::new();
+        inner_tm.write_string(1, "کد ورود شما: 48291");
+        let mut general_msg = ProtoWriter::new();
+        general_msg.write_bytes(15, &inner_tm.into_bytes());
+        let mut btn = ProtoWriter::new();
+        btn.write_string(1, "کپی کد");
+        let mut tpl = ProtoWriter::new();
+        tpl.write_bytes(1, &general_msg.into_bytes());
+        tpl.write_bytes(3, &btn.into_bytes());
+        let mut msg_tpl = ProtoWriter::new();
+        msg_tpl.write_bytes(13, &tpl.into_bytes());
+        let (txt, _) = decode_message_content(&msg_tpl.into_bytes());
+        assert!(txt.contains("کد ورود شما: 48291"));
+        assert!(txt.contains("کپی کد"));
+
+        // 2. PollMessage { 1: question, 2: options }
+        let mut opt1 = ProtoWriter::new();
+        opt1.write_int32(1, 1);
+        opt1.write_string(2, "گزینه اول");
+        let mut poll = ProtoWriter::new();
+        poll.write_string(1, "نسخه جدید چطور است؟");
+        poll.write_bytes(2, &opt1.into_bytes());
+        let mut msg_poll = ProtoWriter::new();
+        msg_poll.write_bytes(29, &poll.into_bytes());
+        let (ptxt, _) = decode_message_content(&msg_poll.into_bytes());
+        assert!(ptxt.contains("نسخه جدید چطور است؟"));
+        assert!(ptxt.contains("گزینه اول"));
+
+        // 3. BankMessage { 1: BankEx { 1: BankMoneyTransfer } }
+        let mut desc_sv = ProtoWriter::new();
+        desc_sv.write_string(1, "بابت خرید");
+        let mut xfer = ProtoWriter::new();
+        xfer.write_int64(3, 500_000);
+        xfer.write_bytes(6, &desc_sv.into_bytes());
+        let mut bank_ex = ProtoWriter::new();
+        bank_ex.write_bytes(1, &xfer.into_bytes());
+        let mut bank = ProtoWriter::new();
+        bank.write_bytes(1, &bank_ex.into_bytes());
+        let mut msg_bank = ProtoWriter::new();
+        msg_bank.write_bytes(1, &bank.into_bytes());
+        let (btxt, _) = decode_message_content(&msg_bank.into_bytes());
+        assert!(btxt.contains("500000"));
+        assert!(btxt.contains("بابت خرید"));
+
+        // 4. ServiceMessage { 2: ext { 5: changedTitle } }
+        let mut chg_title = ProtoWriter::new();
+        chg_title.write_string(1, "گروه جدید");
+        let mut svc_ext = ProtoWriter::new();
+        svc_ext.write_bytes(5, &chg_title.into_bytes());
+        let mut svc = ProtoWriter::new();
+        svc.write_bytes(2, &svc_ext.into_bytes());
+        let mut msg_svc = ProtoWriter::new();
+        msg_svc.write_bytes(11, &svc.into_bytes());
+        let (stxt, _) = decode_message_content(&msg_svc.into_bytes());
+        assert!(stxt.contains("گروه جدید"));
+
+        // 5. JsonMessage { 1: rawJson }
+        let mut json_msg = ProtoWriter::new();
+        json_msg.write_string(1, r#"{"dataType":"location","lat":35.6892}"#);
+        let mut msg_json = ProtoWriter::new();
+        msg_json.write_bytes(7, &json_msg.into_bytes());
+        let (jtxt, _) = decode_message_content(&msg_json.into_bytes());
+        assert!(jtxt.contains("موقعیت مکانی"));
+
+        // 6. Forwarded message encoded as EmptyMessage (5) + QuotedMessage (8)
+        let mut msg_empty = ProtoWriter::new();
+        msg_empty.write_tag(5, 2);
+        msg_empty.write_varint(0);
+
+        let mut fwd_tm = ProtoWriter::new();
+        fwd_tm.write_string(1, "متن پیام بازنشری واقعی");
+        let mut fwd_content = ProtoWriter::new();
+        fwd_content.write_bytes(15, &fwd_tm.into_bytes());
+        let mut quoted = ProtoWriter::new();
+        quoted.write_bytes(5, &fwd_content.into_bytes());
+
+        let mut hist_msg = ProtoWriter::new();
+        hist_msg.write_int32(1, 42);
+        hist_msg.write_int64(2, 999);
+        hist_msg.write_int64(3, 1_700_000_000_000);
+        hist_msg.write_bytes(4, &msg_empty.into_bytes());
+        hist_msg.write_bytes(8, &quoted.into_bytes());
+
+        let mut resp = ProtoWriter::new();
+        resp.write_bytes(1, &hist_msg.into_bytes());
+        let (msgs, _) = decode_load_history_response(&resp.into_bytes());
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].text.contains("متن پیام بازنشری واقعی"));
     }
 }
