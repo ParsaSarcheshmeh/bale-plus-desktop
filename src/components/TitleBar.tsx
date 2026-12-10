@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
+import { Command, Eye, EyeOff, Lock, MonitorOff, ShieldCheck, VenetianMask } from 'lucide-react';
 import appIcon from '../assets/app-icon.png';
 
 interface Props {
@@ -8,8 +8,12 @@ interface Props {
   blockedCount?: number;
   showStatus?: boolean;
   privacyBlur: boolean;
+  streamerMode: boolean;
   hasPin: boolean;
   onTogglePrivacyBlur: () => void;
+  onToggleStreamerMode: () => void;
+  onActivateDecoy: () => void;
+  onOpenCommandPalette: () => void;
   onQuickLock: () => void;
 }
 
@@ -18,8 +22,12 @@ export function TitleBar({
   blockedCount,
   showStatus = true,
   privacyBlur,
+  streamerMode,
   hasPin,
   onTogglePrivacyBlur,
+  onToggleStreamerMode,
+  onActivateDecoy,
+  onOpenCommandPalette,
   onQuickLock,
 }: Props) {
   const [maximized, setMaximized] = useState(false);
@@ -73,6 +81,31 @@ export function TitleBar({
       <div className="win-titlebar-drag" data-tauri-drag-region onDoubleClick={handleToggleMax} />
 
       <div className="win-titlebar-tools">
+        <button
+          type="button"
+          className="win-cmd-pill"
+          onClick={onOpenCommandPalette}
+          title="منوی دستورات سریع (Ctrl+K)"
+        >
+          <Command size={11} />
+          <span>Ctrl+K</span>
+        </button>
+        <button
+          type="button"
+          className={`win-tool-btn ${streamerMode ? 'active' : ''}`}
+          onClick={onToggleStreamerMode}
+          title={streamerMode ? 'خروج از حالت استریمر (Alt+S)' : 'حالت استریمر: مخفی‌سازی پیش‌نمایش و شناسه‌ها (Alt+S)'}
+        >
+          <VenetianMask size={14} />
+        </button>
+        <button
+          type="button"
+          className="win-tool-btn"
+          onClick={onActivateDecoy}
+          title="پرده اضطراری یادداشت‌نویس (Boss Key — Alt+X)"
+        >
+          <MonitorOff size={13} />
+        </button>
         <button
           type="button"
           className={`win-tool-btn ${privacyBlur ? 'active' : ''}`}
