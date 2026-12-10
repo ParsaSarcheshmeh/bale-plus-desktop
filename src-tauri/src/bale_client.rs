@@ -3,10 +3,10 @@ use crate::bale_proto::{
     decode_load_dialogs_response, decode_load_groups_response, decode_load_history_response,
     decode_load_users_response, decode_start_phone_auth, decode_ws_frame,
     encode_get_nasim_file_url, encode_get_upload_url, encode_load_dialogs, encode_load_groups,
-    encode_load_history, encode_load_users, encode_reaction, encode_send_document_message,
-    encode_send_text_message, encode_start_phone_auth, encode_validate_code,
-    encode_validate_password, encode_ws_rpc_envelope, frame_grpc_web, unframe_grpc_web,
-    DecodedEntity, WsFrameKind, BALE_CLIENT_HELLO, BALE_SERVER_HELLO,
+    encode_load_history, encode_load_history_at, encode_load_users, encode_reaction,
+    encode_send_document_message, encode_send_text_message, encode_start_phone_auth,
+    encode_validate_code, encode_validate_password, encode_ws_rpc_envelope, frame_grpc_web,
+    unframe_grpc_web, DecodedEntity, WsFrameKind, BALE_CLIENT_HELLO, BALE_SERVER_HELLO,
 };
 use crate::privacy::PrivacyFirewall;
 use crate::storage::{self, AppPreferences, StoredSession};
@@ -120,6 +120,7 @@ pub struct BaleEngine {
     pub dialogs: Mutex<Vec<ChatDialog>>,
     pub peer_names: Mutex<HashMap<(i32, i32), String>>,
     pub peer_hashes: Mutex<HashMap<(i32, i32), i64>>,
+    pub oldest_dates: Mutex<HashMap<String, i64>>,
     ws_conn: Arc<Mutex<Option<Arc<WsConnection>>>>,
     app_handle: Mutex<Option<AppHandle>>,
     pub bot_offset: Mutex<i64>,
@@ -143,6 +144,7 @@ impl BaleEngine {
             dialogs: Mutex::new(Vec::new()),
             peer_names: Mutex::new(HashMap::new()),
             peer_hashes: Mutex::new(HashMap::new()),
+            oldest_dates: Mutex::new(HashMap::new()),
             ws_conn: Arc::new(Mutex::new(None)),
             app_handle: Mutex::new(None),
             bot_offset: Mutex::new(0),
@@ -872,6 +874,13 @@ impl BaleEngine {
         } else {
             ordered.reverse();
         }
+        if let Some(min_dt) = ordered.iter().map(|h| h.date).filter(|&d| d > 0).min() {
+            let mut od = self.oldest_dates.lock().await;
+            let entry = od.entry(chat_id.to_string()).or_insert(min_dt);
+            if min_dt < *entry {
+                *entry = min_dt;
+            }
+        }
 
         let messages: Vec<ChatMessage> = ordered
             .into_iter()
@@ -941,8 +950,21 @@ impl BaleEngine {
             .collect();
 
         let mut dialogs = self.dialogs.lock().await;
+        let mut final_messages = messages.clone();
         if let Some(chat) = dialogs.iter_mut().find(|d| d.id == chat_id) {
-            chat.messages = messages.clone();
+            if !chat.messages.is_empty() {
+                let newer_ids: std::collections::HashSet<String> =
+                    messages.iter().map(|m| m.id.clone()).collect();
+                let mut merged: Vec<ChatMessage> = chat
+                    .messages
+                    .iter()
+                    .filter(|m| !newer_ids.contains(&m.id))
+                    .cloned()
+                    .collect();
+                merged.extend(messages);
+                final_messages = merged;
+            }
+            chat.messages = final_messages.clone();
             if peer_type == 1 {
                 if let Some(u) = users.iter().find(|u| u.id == peer_id) {
                     if let Some(name) = u.best_display_name() {
@@ -968,7 +990,142 @@ impl BaleEngine {
                 }
             }
         }
-        Ok(messages)
+        Ok(final_messages)
+    }
+
+    pub async fn load_older_messages(&self, chat_id: &str) -> Result<Vec<ChatMessage>, String> {
+        let mode = self.session.lock().await.mode.clone();
+        if mode != "user" {
+            let d = self.dialogs.lock().await;
+            return Ok(d
+                .iter()
+                .find(|x| x.id == chat_id)
+                .map(|x| x.messages.clone())
+                .unwrap_or_default());
+        }
+
+        let before_date = {
+            let od = self.oldest_dates.lock().await;
+            od.get(chat_id).copied().unwrap_or(-1)
+        };
+        let query_date = if before_date > 1 { before_date - 1 } else { -1 };
+
+        let (peer_type, peer_id, access_hash) = parse_peer_id(chat_id)?;
+        let req = encode_load_history_at(peer_type, peer_id, access_hash, query_date, 50);
+        let resp = self
+            .ws_call("bale.messaging.v2.Messaging", "LoadHistory", req)
+            .await?;
+        let (history, users) = decode_load_history_response(&resp);
+
+        {
+            let mut names = self.peer_names.lock().await;
+            let mut hashes = self.peer_hashes.lock().await;
+            for u in &users {
+                if let Some(name) = u.best_display_name() {
+                    names.insert((1, u.id), name);
+                }
+                if u.access_hash != 0 {
+                    hashes.insert((1, u.id), u.access_hash);
+                }
+            }
+        }
+
+        let mut ordered = history;
+        if ordered.iter().any(|h| h.date > 0) {
+            ordered.sort_by_key(|h| h.date);
+        } else {
+            ordered.reverse();
+        }
+        if let Some(min_dt) = ordered.iter().map(|h| h.date).filter(|&d| d > 0).min() {
+            let mut od = self.oldest_dates.lock().await;
+            let entry = od.entry(chat_id.to_string()).or_insert(min_dt);
+            if min_dt < *entry {
+                *entry = min_dt;
+            }
+        }
+
+        let my_id = self.session.lock().await.user_id.unwrap_or(0) as i32;
+        let names = self.peer_names.lock().await;
+
+        let older_batch: Vec<ChatMessage> = ordered
+            .into_iter()
+            .map(|h| {
+                let outgoing = my_id != 0 && h.sender_uid == my_id;
+                let sender = if outgoing {
+                    "شما".to_string()
+                } else {
+                    names
+                        .get(&(1, h.sender_uid))
+                        .cloned()
+                        .unwrap_or_else(|| format!("کاربر {}", h.sender_uid))
+                };
+                let (is_voice, voice_duration, media) = match h.media {
+                    Some(m) => {
+                        let is_v = m.kind == "voice";
+                        let dur = m.duration_secs.map(|s| format!("{}:{:02}", s / 60, s % 60));
+                        let att = MediaAttachment {
+                            kind: m.kind,
+                            file_id: m.file_id.to_string(),
+                            access_hash: m.access_hash.to_string(),
+                            storage_version: m.storage_version,
+                            file_size: m.file_size,
+                            file_name: if m.file_name.is_empty() {
+                                "file".to_string()
+                            } else {
+                                m.file_name
+                            },
+                            mime_type: if m.mime_type.is_empty() {
+                                "application/octet-stream".to_string()
+                            } else {
+                                m.mime_type
+                            },
+                            thumb_data_url: m.thumb_data_url,
+                            width: m.width,
+                            height: m.height,
+                            duration_secs: m.duration_secs,
+                        };
+                        (is_v, dur, Some(att))
+                    }
+                    None => (false, None, None),
+                };
+                ChatMessage {
+                    id: h.rid.to_string(),
+                    sender,
+                    text: h.text,
+                    time: format_bale_time(h.date),
+                    outgoing,
+                    status: "read".to_string(),
+                    reply_to: h.reply_to,
+                    reactions: h
+                        .reactions
+                        .into_iter()
+                        .map(|r| ReactionItem {
+                            emoji: r.code,
+                            count: r.count,
+                            me: false,
+                        })
+                        .collect(),
+                    is_voice,
+                    voice_duration,
+                    media,
+                }
+            })
+            .collect();
+
+        let mut dialogs = self.dialogs.lock().await;
+        if let Some(chat) = dialogs.iter_mut().find(|d| d.id == chat_id) {
+            let older_ids: std::collections::HashSet<String> =
+                older_batch.iter().map(|m| m.id.clone()).collect();
+            let mut combined = older_batch;
+            for m in &chat.messages {
+                if !older_ids.contains(&m.id) {
+                    combined.push(m.clone());
+                }
+            }
+            chat.messages = combined.clone();
+            return Ok(combined);
+        }
+        Ok(older_batch)
     }
 
     async fn download_bale_file_bytes(
@@ -1057,11 +1214,7 @@ impl BaleEngine {
             .download_bale_file_bytes(file_id, access_hash, storage_version)
             .await?;
 
-        let final_mime = if !mime_hint.is_empty() && mime_hint != "application/octet-stream" {
-            mime_hint.to_string()
-        } else {
-            detected_mime
-        };
+        let final_mime = resolve_playable_mime(&detected_mime, mime_hint);
 
         let data_url = format!("data:{final_mime};base64,{}", B64.encode(&bytes));
         Ok(MediaPayload {
@@ -1469,6 +1622,24 @@ fn pick_avatar_color(id: i32) -> String {
     COLORS[(id.unsigned_abs() as usize) % COLORS.len()].to_string()
 }
 
+fn resolve_playable_mime(detected: &str, hint: &str) -> String {
+    let hint_l = hint.trim().to_ascii_lowercase();
+    if detected != "application/octet-stream" {
+        if detected == "video/mp4" && hint_l.starts_with("audio/") {
+            return "audio/mp4".to_string();
+        }
+        if detected == "video/webm" && (hint_l.starts_with("audio/") || hint_l.contains("opus") || hint_l.contains("voice")) {
+            return "audio/webm".to_string();
+        }
+        return detected.to_string();
+    }
+    match hint_l.as_str() {
+        "audio/opus" | "opus" | "voice" | "application/ogg" => "audio/ogg".to_string(),
+        "" => "application/octet-stream".to_string(),
+        _ => hint.trim().to_string(),
+    }
+}
+
 fn detect_mime(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         "image/jpeg".to_string()
@@ -1476,11 +1647,19 @@ fn detect_mime(bytes: &[u8]) -> String {
         "image/png".to_string()
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         "image/webp".to_string()
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+        "audio/wav".to_string()
     } else if bytes.starts_with(b"GIF8") {
         "image/gif".to_string()
     } else if bytes.starts_with(b"OggS") {
         "audio/ogg".to_string()
-    } else if bytes.starts_with(b"ID3") || bytes.starts_with(&[0xff, 0xfb]) {
+    } else if bytes.starts_with(b"fLaC") {
+        "audio/flac".to_string()
+    } else if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        "video/webm".to_string()
+    } else if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0)
+    {
         "audio/mpeg".to_string()
     } else if bytes.get(4..8) == Some(b"ftyp") {
         "video/mp4".to_string()

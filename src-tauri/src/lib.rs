@@ -50,6 +50,7 @@ pub fn run() {
             commands::enter_preview_mode,
             commands::get_dialogs,
             commands::get_chat_history,
+            commands::load_more_messages,
             commands::fetch_bale_media,
             commands::save_bale_file,
             commands::send_bale_file,

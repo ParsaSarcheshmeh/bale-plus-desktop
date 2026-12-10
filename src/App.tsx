@@ -164,6 +164,9 @@ export function App() {
   const [forwardMsg, setForwardMsg] = useState<ChatMessage | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
   const [loadingChat, setLoadingChat] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMoreByChat, setHasMoreByChat] = useState<Record<string, boolean>>({});
+  const loadingMoreRef = useRef(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [unreadWhileUp, setUnreadWhileUp] = useState(0);
   const [isDragOver, setIsDragOver] = useState(false);
@@ -517,6 +520,38 @@ export function App() {
     setTimeout(() => composerRef.current?.focus(), 60);
   };
   selectChatRef.current = selectChat;
+
+  const handleLoadMore = async () => {
+    if (!activeChat || session?.mode !== 'user' || loadingMoreRef.current) return;
+    if (hasMoreByChat[activeChat.id] === false || activeChat.messages.length === 0) return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    const targetId = activeChat.id;
+    const prevLen = activeChat.messages.length;
+    const box = scrollBoxRef.current;
+    const prevHeight = box?.scrollHeight ?? 0;
+    const prevTop = box?.scrollTop ?? 0;
+    isAtBottomRef.current = false;
+    forceBottomUntilRef.current = 0;
+    try {
+      const nextMsgs = await invoke<ChatMessage[]>('load_more_messages', { chatId: targetId });
+      if (nextMsgs.length <= prevLen) {
+        setHasMoreByChat((prev) => ({ ...prev, [targetId]: false }));
+      }
+      setDialogs((prev) => prev.map((d) => (d.id === targetId ? { ...d, messages: nextMsgs } : d)));
+      requestAnimationFrame(() => {
+        const b = scrollBoxRef.current;
+        if (b) {
+          b.scrollTop = prevTop + (b.scrollHeight - prevHeight);
+        }
+      });
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
+  };
 
   const openSavedMessages = () => {
     const saved = dialogs.find((d) => d.id === 'saved' || d.title.includes('ذخیره'));
@@ -1154,6 +1189,15 @@ export function App() {
                 isAtBottomRef.current = atBottom;
                 setShowScrollBottom(distFromBottom > 180);
                 if (atBottom) setUnreadWhileUp(0);
+                if (
+                  el.scrollTop < 70 &&
+                  session.mode === 'user' &&
+                  messages.length >= 20 &&
+                  hasMoreByChat[activeChat.id] !== false &&
+                  !loadingMoreRef.current
+                ) {
+                  void handleLoadMore();
+                }
               }}
             >
               <div ref={messagesColRef} className="tg-messages-col">
@@ -1167,7 +1211,20 @@ export function App() {
                   </div>
                 ) : (
                   <>
-                    {messages.length > 0 && <div className="tg-date-pill">تاریخچه گفتگو</div>}
+                    {messages.length > 0 && session.mode === 'user' && (
+                      loadingMore ? (
+                        <div className="tg-date-pill">در حال بارگذاری پیام‌های قدیمی‌تر...</div>
+                      ) : hasMoreByChat[activeChat.id] === false ? (
+                        <div className="tg-date-pill">ابتدای تاریخچه گفتگو</div>
+                      ) : (
+                        <button type="button" className="tg-load-more-pill" onClick={() => void handleLoadMore()}>
+                          بارگذاری پیام‌های قدیمی‌تر
+                        </button>
+                      )
+                    )}
+                    {messages.length > 0 && session.mode !== 'user' && (
+                      <div className="tg-date-pill">تاریخچه گفتگو</div>
+                    )}
                     {messages.map((m, idx) => {
                       const prev = idx > 0 ? messages[idx - 1] : null;
                       const next = idx < messages.length - 1 ? messages[idx + 1] : null;

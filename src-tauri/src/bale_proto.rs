@@ -450,13 +450,23 @@ pub fn encode_load_dialogs(min_date: i64, limit: i32) -> Vec<u8> {
     w.into_bytes()
 }
 
-pub fn encode_load_history(peer_type: i32, peer_id: i32, access_hash: i64, limit: i32) -> Vec<u8> {
+pub fn encode_load_history_at(
+    peer_type: i32,
+    peer_id: i32,
+    access_hash: i64,
+    before_date: i64,
+    limit: i32,
+) -> Vec<u8> {
     let mut w = ProtoWriter::new();
     w.write_bytes(1, &encode_peer(peer_type, peer_id, access_hash));
-    w.write_int64_always(2, -1);
+    w.write_int64_always(2, before_date);
     w.write_int32(4, 2);
     w.write_int32(5, limit);
     w.into_bytes()
+}
+
+pub fn encode_load_history(peer_type: i32, peer_id: i32, access_hash: i64, limit: i32) -> Vec<u8> {
+    encode_load_history_at(peer_type, peer_id, access_hash, -1, limit)
 }
 
 pub fn encode_send_text_message(
@@ -874,10 +884,26 @@ fn decode_media_struct(bytes: &[u8]) -> (String, DecodedMedia) {
             m.kind = "photo".to_string();
         } else if lower_mime.starts_with("video/") || lower_name.ends_with(".mp4") {
             m.kind = "video".to_string();
-        } else if lower_mime.starts_with("audio/") || lower_name.ends_with(".ogg") || lower_name.ends_with(".mp3") {
+        } else if lower_mime.starts_with("audio/") || lower_mime == "opus" || lower_name.ends_with(".ogg") || lower_name.ends_with(".opus") || lower_name.ends_with(".mp3") {
             m.kind = "audio".to_string();
         } else if m.file_name.is_empty() {
             m.file_name = "فایل ضمیمه".to_string();
+        }
+    }
+
+    if m.kind == "voice" {
+        let lower_mime = m.mime_type.to_ascii_lowercase();
+        if lower_mime.is_empty()
+            || lower_mime == "audio/opus"
+            || lower_mime == "opus"
+            || lower_mime == "voice"
+            || lower_mime == "application/ogg"
+            || lower_mime == "application/octet-stream"
+        {
+            m.mime_type = "audio/ogg".to_string();
+        }
+        if m.file_name.is_empty() {
+            m.file_name = "voice.ogg".to_string();
         }
     }
 
@@ -2171,5 +2197,39 @@ mod tests {
         let (msgs, _) = decode_load_history_response(&resp.into_bytes());
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].text.contains("متن پیام بازنشری واقعی"));
+    }
+
+    #[test]
+    fn voice_mime_normalizes_opus_and_history_pagination_encodes_date() {
+        let mut voice_ex = ProtoWriter::new();
+        voice_ex.write_int32(1, 18);
+        let mut doc_ext = ProtoWriter::new();
+        doc_ext.write_bytes(3, &voice_ex.into_bytes());
+        let mut doc = ProtoWriter::new();
+        doc.write_int64(1, 111222);
+        doc.write_int64(2, 333444);
+        doc.write_int32(3, 4096);
+        doc.write_string(5, "audio/opus");
+        doc.write_bytes(7, &doc_ext.into_bytes());
+
+        let (cap, media) = decode_media_struct(&doc.into_bytes());
+        assert_eq!(cap, "");
+        assert_eq!(media.kind, "voice");
+        assert_eq!(media.mime_type, "audio/ogg");
+        assert_eq!(media.duration_secs, Some(18));
+
+        let req = encode_load_history_at(1, 500, 99, 1_700_000_000_000, 50);
+        let mut pr = ProtoReader::new(&req);
+        let mut saw_date = None;
+        let mut saw_limit = None;
+        while let Ok(Some((f, v))) = pr.next_field() {
+            match (f, v) {
+                (2, ProtoField::Varint(n)) => saw_date = Some(n as i64),
+                (5, ProtoField::Varint(n)) => saw_limit = Some(n as i32),
+                _ => {}
+            }
+        }
+        assert_eq!(saw_date, Some(1_700_000_000_000));
+        assert_eq!(saw_limit, Some(50));
     }
 }
