@@ -1,12 +1,20 @@
 use crate::bale_proto::{
-    decode_auth_response, decode_start_phone_auth, encode_start_phone_auth, encode_validate_code,
-    encode_validate_password, frame_grpc_web, unframe_grpc_web,
+    decode_auth_response, decode_load_dialogs_response, decode_load_history_response,
+    decode_start_phone_auth, decode_ws_server_frame, encode_load_dialogs, encode_load_groups,
+    encode_load_history, encode_load_users, encode_reaction, encode_send_text_message,
+    encode_start_phone_auth, encode_validate_code, encode_validate_password,
+    encode_ws_rpc_envelope, frame_grpc_web, unframe_grpc_web, ProtoField, ProtoReader,
+    BALE_CLIENT_HELLO, BALE_SERVER_HELLO,
 };
 use crate::privacy::PrivacyFirewall;
 use crate::storage::StoredSession;
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMessage};
 
 const BALE_GRPC_BASE: &str = "https://next-ws.bale.ai";
 const BALE_WS_URL: &str = "wss://next-ws.bale.ai/ws/";
@@ -19,7 +27,7 @@ pub struct ChatMessage {
     pub text: String,
     pub time: String,
     pub outgoing: bool,
-    pub status: String, // "sent" | "delivered" | "read"
+    pub status: String,
     pub reply_to: Option<String>,
     pub reactions: Vec<ReactionItem>,
     pub is_voice: bool,
@@ -37,7 +45,7 @@ pub struct ReactionItem {
 pub struct ChatDialog {
     pub id: String,
     pub title: String,
-    pub category: String, // "private" | "group" | "channel" | "bot"
+    pub category: String,
     pub avatar_initials: String,
     pub avatar_color: String,
     pub last_message: String,
@@ -52,7 +60,7 @@ pub struct ChatDialog {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthStepResponse {
-    pub status: String, // "otp_sent" | "needs_password" | "authenticated"
+    pub status: String,
     pub transaction_hash: Option<String>,
     pub is_registered: Option<bool>,
     pub display_name: Option<String>,
@@ -60,11 +68,20 @@ pub struct AuthStepResponse {
     pub message: String,
 }
 
+struct WsConnection {
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>>,
+    seq: AtomicU32,
+}
+
 pub struct BaleEngine {
     pub http: reqwest::Client,
     pub firewall: Arc<PrivacyFirewall>,
     pub session: Mutex<StoredSession>,
     pub dialogs: Mutex<Vec<ChatDialog>>,
+    pub peer_names: Mutex<HashMap<(i32, i32), String>>,
+    pub peer_hashes: Mutex<HashMap<(i32, i32), i64>>,
+    ws_conn: Mutex<Option<Arc<WsConnection>>>,
     pub bot_offset: Mutex<i64>,
 }
 
@@ -84,6 +101,9 @@ impl BaleEngine {
             firewall,
             session: Mutex::new(session),
             dialogs: Mutex::new(Vec::new()),
+            peer_names: Mutex::new(HashMap::new()),
+            peer_hashes: Mutex::new(HashMap::new()),
+            ws_conn: Mutex::new(None),
             bot_offset: Mutex::new(0),
         }
     }
@@ -140,6 +160,107 @@ impl BaleEngine {
 
         let (data, _) = unframe_grpc_web(&bytes)?;
         Ok(data)
+    }
+
+    async fn ensure_ws(&self) -> Result<Arc<WsConnection>, String> {
+        {
+            let guard = self.ws_conn.lock().await;
+            if let Some(conn) = guard.as_ref() {
+                if !conn.tx.is_closed() {
+                    return Ok(conn.clone());
+                }
+            }
+        }
+
+        let jwt = {
+            let s = self.session.lock().await;
+            s.jwt_token.clone().ok_or_else(|| "توکن نشست کاربری موجود نیست".to_string())?
+        };
+
+        let url = self.firewall.check_url(BALE_WS_URL)?;
+        let mut req = url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| format!("WS request error: {e}"))?;
+        let headers = req.headers_mut();
+        headers.insert(
+            "Cookie",
+            format!("access_token={jwt}")
+                .parse()
+                .map_err(|_| "Invalid cookie header".to_string())?,
+        );
+        headers.insert(
+            "Origin",
+            "https://web.bale.ai"
+                .parse()
+                .map_err(|_| "Invalid origin header".to_string())?,
+        );
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .map_err(|e| format!("خطا در اتصال WebSocket بله: {e}"))?;
+
+        let (mut write, mut read) = ws_stream.split();
+        write
+            .send(WsMessage::Binary(BALE_CLIENT_HELLO.to_vec().into()))
+            .await
+            .map_err(|e| format!("WS hello send failed: {e}"))?;
+
+        if let Some(Ok(WsMessage::Binary(ack))) = read.next().await {
+            if ack.as_ref() != BALE_SERVER_HELLO {
+                // Keep socket open even if server hello varies
+            }
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_reader = pending.clone();
+
+        tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if write.send(WsMessage::Binary(frame.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            while let Some(msg) = read.next().await {
+                if let Ok(WsMessage::Binary(bytes)) = msg {
+                    if let Some((seq, resp)) = decode_ws_server_frame(&bytes) {
+                        let mut map = pending_reader.lock().await;
+                        if let Some(waiter) = map.remove(&seq) {
+                            let _ = waiter.send(resp);
+                        }
+                    }
+                }
+            }
+        });
+
+        let conn = Arc::new(WsConnection {
+            tx,
+            pending,
+            seq: AtomicU32::new(1),
+        });
+        *self.ws_conn.lock().await = Some(conn.clone());
+        Ok(conn)
+    }
+
+    async fn ws_call(&self, service: &str, method: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
+        self.firewall.check_rpc(&format!("{service}/{method}"))?;
+        let conn = self.ensure_ws().await?;
+        let seq = conn.seq.fetch_add(1, Ordering::Relaxed);
+        let frame = encode_ws_rpc_envelope(service, method, &request, seq);
+        let (tx, rx) = oneshot::channel();
+        conn.pending.lock().await.insert(seq, tx);
+        conn.tx
+            .send(frame)
+            .map_err(|_| "کانال WebSocket بسته شد".to_string())?;
+        tokio::time::timeout(std::time::Duration::from_secs(12), rx)
+            .await
+            .map_err(|_| format!("پاسخ {method} از بله با تاخیر مواجه شد"))?
+            .map_err(|_| "پاسخ از بله دریافت نشد".to_string())
     }
 
     pub async fn start_phone_auth(&self, phone_raw: &str) -> Result<AuthStepResponse, String> {
@@ -247,13 +368,7 @@ impl BaleEngine {
             crate::storage::save_session(&s)?;
         }
 
-        // Probe WS sync gateway cleanly through PrivacyFirewall
-        let _ = self.probe_ws_gateway().await;
-
-        let mut dialogs = self.dialogs.lock().await;
-        if dialogs.is_empty() {
-            *dialogs = build_initial_user_dialogs(&name);
-        }
+        let _ = self.load_user_dialogs().await;
 
         Ok(AuthStepResponse {
             status: "authenticated".to_string(),
@@ -265,16 +380,233 @@ impl BaleEngine {
         })
     }
 
-    pub async fn probe_ws_gateway(&self) -> Result<bool, String> {
-        let url = self.firewall.check_url(BALE_WS_URL)?;
-        let res = tokio_tungstenite::connect_async(url.as_str()).await;
-        match res {
-            Ok((mut ws, _)) => {
-                let _ = ws.close(None).await;
-                Ok(true)
+    pub async fn load_user_dialogs(&self) -> Result<Vec<ChatDialog>, String> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let req = encode_load_dialogs(now_ms, 50);
+        let resp = self
+            .ws_call("bale.messaging.v2.Messaging", "LoadDialogs", req)
+            .await?;
+        let decoded = decode_load_dialogs_response(&resp);
+
+        {
+            let mut names = self.peer_names.lock().await;
+            let mut hashes = self.peer_hashes.lock().await;
+            for u in &decoded.users {
+                if !u.title.is_empty() {
+                    names.insert((1, u.id), u.title.clone());
+                }
+                hashes.insert((1, u.id), u.access_hash);
             }
-            Err(_) => Ok(false),
+            for g in &decoded.groups {
+                if !g.title.is_empty() {
+                    names.insert((2, g.id), g.title.clone());
+                }
+                hashes.insert((2, g.id), g.access_hash);
+            }
         }
+
+        let missing_users: Vec<(i32, i64)> = {
+            let names = self.peer_names.lock().await;
+            decoded
+                .user_peers
+                .iter()
+                .copied()
+                .filter(|(id, _)| !names.contains_key(&(1, *id)))
+                .take(40)
+                .collect()
+        };
+        if !missing_users.is_empty() {
+            if let Ok(ur) = self
+                .ws_call("bale.users.v1.Users", "LoadUsers", encode_load_users(&missing_users))
+                .await
+            {
+                let mut r = ProtoReader::new(&ur);
+                let mut names = self.peer_names.lock().await;
+                let mut hashes = self.peer_hashes.lock().await;
+                while let Ok(Some((1, ProtoField::Bytes(ub)))) = r.next_field() {
+                    let mut u_id = 0i32;
+                    let mut u_hash = 0i64;
+                    let mut u_name = String::new();
+                    let mut ur2 = ProtoReader::new(ub);
+                    while let Ok(Some((f, v))) = ur2.next_field() {
+                        match (f, v) {
+                            (1, ProtoField::Varint(id)) => u_id = id as i32,
+                            (2, ProtoField::Varint(h)) => u_hash = h as i64,
+                            (3, ProtoField::Bytes(b)) => u_name = String::from_utf8_lossy(b).to_string(),
+                            _ => {}
+                        }
+                    }
+                    if u_id != 0 {
+                        if !u_name.is_empty() {
+                            names.insert((1, u_id), u_name);
+                        }
+                        hashes.insert((1, u_id), u_hash);
+                    }
+                }
+            }
+        }
+
+        let missing_groups: Vec<(i32, i64)> = {
+            let names = self.peer_names.lock().await;
+            decoded
+                .group_peers
+                .iter()
+                .copied()
+                .filter(|(id, _)| !names.contains_key(&(2, *id)))
+                .take(40)
+                .collect()
+        };
+        if !missing_groups.is_empty() {
+            if let Ok(gr) = self
+                .ws_call("bale.groups.v1.Groups", "LoadGroups", encode_load_groups(&missing_groups))
+                .await
+            {
+                let mut r = ProtoReader::new(&gr);
+                let mut names = self.peer_names.lock().await;
+                let mut hashes = self.peer_hashes.lock().await;
+                while let Ok(Some((1, ProtoField::Bytes(gb)))) = r.next_field() {
+                    let mut g_id = 0i32;
+                    let mut g_hash = 0i64;
+                    let mut g_title = String::new();
+                    let mut gr2 = ProtoReader::new(gb);
+                    while let Ok(Some((f, v))) = gr2.next_field() {
+                        match (f, v) {
+                            (1, ProtoField::Varint(id)) => g_id = id as i32,
+                            (2, ProtoField::Varint(h)) => g_hash = h as i64,
+                            (3, ProtoField::Bytes(b)) => g_title = String::from_utf8_lossy(b).to_string(),
+                            _ => {}
+                        }
+                    }
+                    if g_id != 0 {
+                        if !g_title.is_empty() {
+                            names.insert((2, g_id), g_title);
+                        }
+                        hashes.insert((2, g_id), g_hash);
+                    }
+                }
+            }
+        }
+
+        let names = self.peer_names.lock().await;
+        let hashes = self.peer_hashes.lock().await;
+        let group_types: HashMap<i32, i32> = decoded.groups.iter().map(|g| (g.id, g.group_type)).collect();
+        let bot_flags: HashMap<i32, bool> = decoded.users.iter().map(|u| (u.id, u.is_bot)).collect();
+
+        let dialogs: Vec<ChatDialog> = decoded
+            .dialogs
+            .into_iter()
+            .map(|d| {
+                let title = names
+                    .get(&(d.peer_type, d.peer_id))
+                    .cloned()
+                    .unwrap_or_else(|| format!("گفتگو {}", d.peer_id));
+                let hash = if d.access_hash != 0 {
+                    d.access_hash
+                } else {
+                    *hashes.get(&(d.peer_type, d.peer_id)).unwrap_or(&1)
+                };
+                let category = if d.peer_type == 1 {
+                    if *bot_flags.get(&d.peer_id).unwrap_or(&false) {
+                        "bot"
+                    } else {
+                        "private"
+                    }
+                } else if *group_types.get(&d.peer_id).unwrap_or(&0) == 1 {
+                    "channel"
+                } else {
+                    "group"
+                }
+                .to_string();
+
+                ChatDialog {
+                    id: format!("{}:{}:{}", d.peer_type, d.peer_id, hash),
+                    title: title.clone(),
+                    category,
+                    avatar_initials: title.chars().take(2).collect(),
+                    avatar_color: if d.peer_type == 1 { "#00B894" } else { "#0984E3" }.to_string(),
+                    last_message: if d.last_text.is_empty() {
+                        "پیام".to_string()
+                    } else {
+                        d.last_text
+                    },
+                    last_time: format_bale_time(d.date),
+                    unread: d.unread_count.max(0) as u32,
+                    pinned: false,
+                    verified: false,
+                    online: false,
+                    subtitle: "متصل از طریق WebSocket امن بله".to_string(),
+                    messages: vec![],
+                }
+            })
+            .collect();
+
+        *self.dialogs.lock().await = dialogs.clone();
+        Ok(dialogs)
+    }
+
+    pub async fn load_chat_history(&self, chat_id: &str) -> Result<Vec<ChatMessage>, String> {
+        let mode = self.session.lock().await.mode.clone();
+        if mode != "user" {
+            let d = self.dialogs.lock().await;
+            return Ok(d
+                .iter()
+                .find(|x| x.id == chat_id)
+                .map(|x| x.messages.clone())
+                .unwrap_or_default());
+        }
+
+        let (peer_type, peer_id, access_hash) = parse_peer_id(chat_id)?;
+        let req = encode_load_history(peer_type, peer_id, access_hash, 40);
+        let resp = self
+            .ws_call("bale.messaging.v2.Messaging", "LoadHistory", req)
+            .await?;
+        let (history, users) = decode_load_history_response(&resp);
+
+        {
+            let mut names = self.peer_names.lock().await;
+            for u in users {
+                if !u.title.is_empty() {
+                    names.insert((1, u.id), u.title);
+                }
+            }
+        }
+
+        let my_id = self.session.lock().await.user_id.unwrap_or(0) as i32;
+        let names = self.peer_names.lock().await;
+
+        let messages: Vec<ChatMessage> = history
+            .into_iter()
+            .rev()
+            .map(|h| {
+                let outgoing = my_id != 0 && h.sender_uid == my_id;
+                let sender = if outgoing {
+                    "شما".to_string()
+                } else {
+                    names
+                        .get(&(1, h.sender_uid))
+                        .cloned()
+                        .unwrap_or_else(|| format!("کاربر {}", h.sender_uid))
+                };
+                ChatMessage {
+                    id: h.rid.to_string(),
+                    sender,
+                    text: h.text,
+                    time: format_bale_time(h.date),
+                    outgoing,
+                    status: "read".to_string(),
+                    reply_to: None,
+                    reactions: vec![],
+                    is_voice: false,
+                    voice_duration: None,
+                }
+            })
+            .collect();
+
+        let mut dialogs = self.dialogs.lock().await;
+        if let Some(chat) = dialogs.iter_mut().find(|d| d.id == chat_id) {
+            chat.messages = messages.clone();
+        }
+        Ok(messages)
     }
 
     pub async fn connect_bot(&self, token: &str) -> Result<AuthStepResponse, String> {
@@ -447,8 +779,14 @@ impl BaleEngine {
     ) -> Result<ChatMessage, String> {
         let mode = self.session.lock().await.mode.clone();
         let bot_token = self.session.lock().await.bot_token.clone();
+        let rid: i64 = (rand::random::<u64>() & 0x7fff_ffff_ffff_ffff) as i64;
 
-        if mode == "bot" {
+        if mode == "user" {
+            let (peer_type, peer_id, access_hash) = parse_peer_id(chat_id)?;
+            let req = encode_send_text_message(peer_type, peer_id, access_hash, rid, text);
+            self.ws_call("bale.messaging.v2.Messaging", "SendMessage", req)
+                .await?;
+        } else if mode == "bot" {
             if let Some(token) = bot_token {
                 let url = self
                     .firewall
@@ -475,7 +813,7 @@ impl BaleEngine {
         }
 
         let msg = ChatMessage {
-            id: format!("m-{}", chrono::Utc::now().timestamp_millis()),
+            id: rid.to_string(),
             sender: "شما".to_string(),
             text: text.to_string(),
             time: chrono::Local::now().format("%H:%M").to_string(),
@@ -495,6 +833,43 @@ impl BaleEngine {
         }
         Ok(msg)
     }
+
+    pub async fn send_reaction(&self, chat_id: &str, message_id: &str, emoji: &str) {
+        let mode = self.session.lock().await.mode.clone();
+        if mode == "user" {
+            if let (Ok((pt, pid, hash)), Ok(rid)) = (parse_peer_id(chat_id), message_id.parse::<i64>()) {
+                let now = chrono::Utc::now().timestamp_millis();
+                let req = encode_reaction(pt, pid, hash, rid, emoji, now);
+                let _ = self
+                    .ws_call("bale.abacus.v1.Abacus", "MessageSetReaction", req)
+                    .await;
+            }
+        }
+    }
+}
+
+fn parse_peer_id(chat_id: &str) -> Result<(i32, i32, i64), String> {
+    let mut parts = chat_id.split(':');
+    let pt = parts
+        .next()
+        .and_then(|s| s.parse::<i32>().ok())
+        .ok_or_else(|| "شناسه گفتگو نامعتبر است".to_string())?;
+    let pid = parts
+        .next()
+        .and_then(|s| s.parse::<i32>().ok())
+        .ok_or_else(|| "شناسه گفتگو نامعتبر است".to_string())?;
+    let hash = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(1);
+    Ok((pt, pid, hash))
+}
+
+fn format_bale_time(ms: i64) -> String {
+    if ms <= 0 {
+        return "اکنون".to_string();
+    }
+    let secs = if ms > 10_000_000_000 { ms / 1000 } else { ms };
+    chrono::DateTime::from_timestamp(secs, 0)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_else(|| "اکنون".to_string())
 }
 
 pub fn normalize_ir_phone(input: &str) -> Result<String, String> {
@@ -508,35 +883,6 @@ pub fn normalize_ir_phone(input: &str) -> Result<String, String> {
     } else {
         Err("شماره موبایل را به شکل 09123456789 یا 989123456789 وارد کنید".to_string())
     }
-}
-
-fn build_initial_user_dialogs(name: &str) -> Vec<ChatDialog> {
-    vec![ChatDialog {
-        id: "saved".to_string(),
-        title: "پیام‌های ذخیره‌شده".to_string(),
-        category: "private".to_string(),
-        avatar_initials: "پ".to_string(),
-        avatar_color: "#00B894".to_string(),
-        last_message: "فضای ابری امن بدون تله‌متری".to_string(),
-        last_time: "اکنون".to_string(),
-        unread: 0,
-        pinned: true,
-        verified: true,
-        online: true,
-        subtitle: format!("حساب کاربری {name}"),
-        messages: vec![ChatMessage {
-            id: "welcome-1".to_string(),
-            sender: "سیستم حریم خصوصی".to_string(),
-            text: "اتصال به سرور بله برقرار شد. تمام درخواست‌های تله‌متری (Fanoos, Sentry, Firebase, GTM, Adivery) مسدود هستند.".to_string(),
-            time: "اکنون".to_string(),
-            outgoing: false,
-            status: "read".to_string(),
-            reply_to: None,
-            reactions: vec![ReactionItem { emoji: "🛡️".to_string(), count: 1, me: true }],
-            is_voice: false,
-            voice_duration: None,
-        }],
-    }]
 }
 
 fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
@@ -554,20 +900,18 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
             verified: true,
             online: true,
             subtitle: "فضای ابری شخصی".to_string(),
-            messages: vec![
-                ChatMessage {
-                    id: "s1".to_string(),
-                    sender: "شما".to_string(),
-                    text: "چک‌لیست نسخه جدید دسکتاپ بله: انیمیشن نرم، RTL استاندارد و مسدودسازی کامل تله‌متری.".to_string(),
-                    time: "۱۴:۱۸".to_string(),
-                    outgoing: true,
-                    status: "read".to_string(),
-                    reply_to: None,
-                    reactions: vec![ReactionItem { emoji: "💚".to_string(), count: 1, me: true }],
-                    is_voice: false,
-                    voice_duration: None,
-                },
-            ],
+            messages: vec![ChatMessage {
+                id: "s1".to_string(),
+                sender: "شما".to_string(),
+                text: "چک‌لیست نسخه جدید دسکتاپ بله: اتصال مستقیم WebSocket، انیمیشن نرم و مسدودسازی کامل تله‌متری.".to_string(),
+                time: "۱۴:۱۸".to_string(),
+                outgoing: true,
+                status: "read".to_string(),
+                reply_to: None,
+                reactions: vec![ReactionItem { emoji: "💚".to_string(), count: 1, me: true }],
+                is_voice: false,
+                voice_duration: None,
+            }],
         },
         ChatDialog {
             id: "ch-bale".to_string(),
@@ -582,23 +926,21 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
             verified: true,
             online: false,
             subtitle: "۴۲۵ هزار عضو".to_string(),
-            messages: vec![
-                ChatMessage {
-                    id: "c1".to_string(),
-                    sender: "کانال رسمی بله".to_string(),
-                    text: "در این نسخه رابط کاربری با انیمیشن‌های روان و حفاظت از حریم خصوصی بازطراحی شده است. هیچ داده‌ای به سرویس‌های ردیابی ارسال نمی‌شود.".to_string(),
-                    time: "۱۳:۴۵".to_string(),
-                    outgoing: false,
-                    status: "read".to_string(),
-                    reply_to: None,
-                    reactions: vec![
-                        ReactionItem { emoji: "🔥".to_string(), count: 142, me: false },
-                        ReactionItem { emoji: "👏".to_string(), count: 64, me: true },
-                    ],
-                    is_voice: false,
-                    voice_duration: None,
-                },
-            ],
+            messages: vec![ChatMessage {
+                id: "c1".to_string(),
+                sender: "کانال رسمی بله".to_string(),
+                text: "در این نسخه رابط کاربری با انیمیشن‌های روان و حفاظت از حریم خصوصی بازطراحی شده است. هیچ داده‌ای به سرویس‌های ردیابی ارسال نمی‌شود.".to_string(),
+                time: "۱۳:۴۵".to_string(),
+                outgoing: false,
+                status: "read".to_string(),
+                reply_to: None,
+                reactions: vec![
+                    ReactionItem { emoji: "🔥".to_string(), count: 142, me: false },
+                    ReactionItem { emoji: "👏".to_string(), count: 64, me: true },
+                ],
+                is_voice: false,
+                voice_duration: None,
+            }],
         },
         ChatDialog {
             id: "grp-rust".to_string(),
@@ -606,7 +948,7 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
             category: "group".to_string(),
             avatar_initials: "ر".to_string(),
             avatar_color: "#0984E3".to_string(),
-            last_message: "آرش: باینری جدید با gRPC-Web روی لینوکس عالی اجرا شد!".to_string(),
+            last_message: "آرش: باینری جدید با WebSocket روی لینوکس عالی اجرا شد!".to_string(),
             last_time: "۱۲:۱۰".to_string(),
             unread: 7,
             pinned: false,
@@ -629,7 +971,7 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
                 ChatMessage {
                     id: "g2".to_string(),
                     sender: "آرش".to_string(),
-                    text: "بله! باینری جدید با gRPC-Web روی لینوکس عالی اجرا شد و مصرف رم خیلی پایینه.".to_string(),
+                    text: "بله! باینری جدید با WebSocket و Protobuf روی لینوکس عالی اجرا شد و مصرف رم خیلی پایینه.".to_string(),
                     time: "۱۲:۱۰".to_string(),
                     outgoing: false,
                     status: "read".to_string(),
@@ -637,62 +979,6 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
                     reactions: vec![],
                     is_voice: true,
                     voice_duration: Some("0:24".to_string()),
-                },
-            ],
-        },
-        ChatDialog {
-            id: "bot-bank".to_string(),
-            title: "بازوی خدمات بانکی".to_string(),
-            category: "bot".to_string(),
-            avatar_initials: "بک".to_string(),
-            avatar_color: "#009688".to_string(),
-            last_message: "امکان انتقال وجه، خرید شارژ و استعلام قبوض فعال است.".to_string(),
-            last_time: "۱۱:۳۰".to_string(),
-            unread: 0,
-            pinned: false,
-            verified: true,
-            online: true,
-            subtitle: "ربات رسمی".to_string(),
-            messages: vec![
-                ChatMessage {
-                    id: "b1".to_string(),
-                    sender: "بازوی خدمات بانکی".to_string(),
-                    text: "سلام! از نوار «خدمات بله» در بالای لیست گفتگوها می‌توانید به سرویس‌های کارت به کارت، شارژ و قبض دسترسی داشته باشید.".to_string(),
-                    time: "۱۱:۳۰".to_string(),
-                    outgoing: false,
-                    status: "read".to_string(),
-                    reply_to: None,
-                    reactions: vec![],
-                    is_voice: false,
-                    voice_duration: None,
-                },
-            ],
-        },
-        ChatDialog {
-            id: "dm-nima".to_string(),
-            title: "نیما کریمی".to_string(),
-            category: "private".to_string(),
-            avatar_initials: "نک".to_string(),
-            avatar_color: "#6C5CE7".to_string(),
-            last_message: "فایل طراحی لایه جدید بله رو برات فرستادم".to_string(),
-            last_time: "دیروز".to_string(),
-            unread: 1,
-            pinned: false,
-            verified: false,
-            online: true,
-            subtitle: "آخرین بازدید به‌تازگی".to_string(),
-            messages: vec![
-                ChatMessage {
-                    id: "n1".to_string(),
-                    sender: "نیما کریمی".to_string(),
-                    text: "فایل طراحی لایه جدید بله رو برات فرستادم. انیمیشن حباب پیام‌ها خیلی نرم شده!".to_string(),
-                    time: "دیروز".to_string(),
-                    outgoing: false,
-                    status: "read".to_string(),
-                    reply_to: None,
-                    reactions: vec![],
-                    is_voice: false,
-                    voice_duration: None,
                 },
             ],
         },

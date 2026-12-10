@@ -92,6 +92,19 @@ export function App() {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [activeChat?.id, activeChat?.messages.length]);
 
+  const selectChat = async (id: string) => {
+    setActiveId(id);
+    setDialogs((prev) => prev.map((x) => (x.id === id ? { ...x, unread: 0 } : x)));
+    if (session?.mode === 'user') {
+      try {
+        const msgs = await invoke<ChatMessage[]>('get_chat_history', { chatId: id });
+        setDialogs((prev) => prev.map((x) => (x.id === id ? { ...x, messages: msgs } : x)));
+      } catch (e) {
+        showToast(String(e));
+      }
+    }
+  };
+
   const toggleTheme = async () => {
     const next = theme === 'light' ? 'dark' : 'light';
     setTheme(next);
@@ -247,10 +260,7 @@ export function App() {
             <div
               key={d.id}
               className={`dialog-row ${activeChat?.id === d.id ? 'active' : ''}`}
-              onClick={() => {
-                setActiveId(d.id);
-                setDialogs((prev) => prev.map((x) => (x.id === d.id ? { ...x, unread: 0 } : x)));
-              }}
+              onClick={() => selectChat(d.id)}
             >
               <div className="avatar-circle" style={{ background: d.avatar_color }}>
                 {d.avatar_initials}

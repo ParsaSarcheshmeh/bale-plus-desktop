@@ -104,11 +104,22 @@ pub async fn get_dialogs(state: State<'_, AppState>) -> Result<Vec<ChatDialog>, 
     if mode == "bot" {
         return state.engine.sync_bot_updates().await;
     }
+    if mode == "user" {
+        return state.engine.load_user_dialogs().await;
+    }
     let dialogs = state.engine.dialogs.lock().await.clone();
     if dialogs.is_empty() && mode == "preview" {
         return state.engine.enter_preview_mode().await;
     }
     Ok(dialogs)
+}
+
+#[tauri::command]
+pub async fn get_chat_history(
+    state: State<'_, AppState>,
+    chat_id: String,
+) -> Result<Vec<ChatMessage>, String> {
+    state.engine.load_chat_history(&chat_id).await
 }
 
 #[tauri::command]
@@ -128,6 +139,7 @@ pub async fn toggle_reaction(
     message_id: String,
     emoji: String,
 ) -> Result<Vec<ChatDialog>, String> {
+    state.engine.send_reaction(&chat_id, &message_id, &emoji).await;
     let mut dialogs = state.engine.dialogs.lock().await;
     if let Some(chat) = dialogs.iter_mut().find(|d| d.id == chat_id) {
         if let Some(msg) = chat.messages.iter_mut().find(|m| m.id == message_id) {

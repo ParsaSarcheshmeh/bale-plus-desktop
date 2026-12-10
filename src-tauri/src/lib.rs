@@ -33,6 +33,7 @@ pub fn run() {
             commands::connect_bot_token,
             commands::enter_preview_mode,
             commands::get_dialogs,
+            commands::get_chat_history,
             commands::send_chat_message,
             commands::toggle_reaction,
             commands::save_theme_pref,
