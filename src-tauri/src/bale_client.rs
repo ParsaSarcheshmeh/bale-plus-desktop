@@ -1240,7 +1240,7 @@ impl BaleEngine {
         let (bytes, _) = self
             .download_bale_file_bytes(file_id, access_hash, storage_version)
             .await?;
-        let dl_dir = dirs::download_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Downloads"));
+        let dl_dir = crate::storage::downloads_dir();
         std::fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
         let safe_name: String = file_name
             .chars()

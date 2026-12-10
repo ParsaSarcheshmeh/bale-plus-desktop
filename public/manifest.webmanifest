@@ -1,0 +1,12 @@
+{
+  "name": "Bale Client — Privacy Messenger",
+  "short_name": "Bale Privacy",
+  "description": "Zero-telemetry native desktop & mobile client for Bale with Living UI, EXIF stripper, and Anti-Delete Vault.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#08242b",
+  "theme_color": "#00a884",
+  "dir": "rtl",
+  "lang": "fa"
+}

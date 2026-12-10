@@ -525,6 +525,37 @@ pub fn configure_webview_webrtc(win: &tauri::WebviewWindow) {
 }
 
 #[tauri::command]
+pub fn get_platform_info() -> String {
+    #[cfg(target_os = "android")]
+    { "android".to_string() }
+    #[cfg(target_os = "ios")]
+    { "ios".to_string() }
+    #[cfg(target_os = "linux")]
+    { "linux".to_string() }
+    #[cfg(target_os = "windows")]
+    { "windows".to_string() }
+    #[cfg(target_os = "macos")]
+    { "macos".to_string() }
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "windows", target_os = "macos")))]
+    { "unknown".to_string() }
+}
+
+#[tauri::command]
+pub fn set_content_protection(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.set_content_protected(enabled);
+        }
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+    }
+    Ok(enabled)
+}
+
+#[tauri::command]
 pub async fn open_bale_meet_window(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -538,27 +569,35 @@ pub async fn open_bale_meet_window(
         format!("https://meet.bale.ai/{}", meet_url.trim().trim_start_matches('/'))
     };
     let checked = state.engine.firewall.check_url(&raw)?;
-    if let Some(existing) = app.get_webview_window("bale-meet") {
-        let _ = existing.destroy();
-    }
-    let blank: tauri::Url = "about:blank".parse().map_err(|e| format!("{e}"))?;
-    let mut builder = tauri::WebviewWindowBuilder::new(
-        &app,
-        "bale-meet",
-        tauri::WebviewUrl::External(blank),
-    )
-    .title("ملاقات بله — Bale Meet")
-    .inner_size(1060.0, 720.0)
-    .center();
-    #[cfg(target_os = "linux")]
+    #[cfg(desktop)]
     {
-        builder = builder.user_agent(WEBRTC_SAFARI_UA);
+        if let Some(existing) = app.get_webview_window("bale-meet") {
+            let _ = existing.destroy();
+        }
+        let blank: tauri::Url = "about:blank".parse().map_err(|e| format!("{e}"))?;
+        let mut builder = tauri::WebviewWindowBuilder::new(
+            &app,
+            "bale-meet",
+            tauri::WebviewUrl::External(blank),
+        )
+        .title("ملاقات بله — Bale Meet")
+        .inner_size(1060.0, 720.0)
+        .center();
+        #[cfg(target_os = "linux")]
+        {
+            builder = builder.user_agent(WEBRTC_SAFARI_UA);
+        }
+        let win = builder
+            .build()
+            .map_err(|e| format!("خطا در باز کردن پنجره meet.bale.ai: {e}"))?;
+        configure_webview_webrtc_and_navigate(&win, Some(checked.to_string()));
+        Ok(())
     }
-    let win = builder
-        .build()
-        .map_err(|e| format!("خطا در باز کردن پنجره meet.bale.ai: {e}"))?;
-    configure_webview_webrtc_and_navigate(&win, Some(checked.to_string()));
-    Ok(())
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err(format!("در نسخه موبایل از تماس داخلی یا لینک تاییدشده استفاده کنید: {}", checked))
+    }
 }
 
 #[tauri::command]
