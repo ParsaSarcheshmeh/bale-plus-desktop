@@ -203,7 +203,7 @@ body,
 }
 
 .shield-chip {
-  height: 30px;
+  height: 32px;
   padding: 0 10px;
   border-radius: 99px;
   border: 1px solid var(--border-subtle);
@@ -214,7 +214,10 @@ body,
   font-weight: 700;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
+  flex-shrink: 0;
+  white-space: nowrap;
   cursor: pointer;
   transition: transform 0.12s var(--tg-spring), background-color 0.14s ease;
 }
@@ -429,13 +432,19 @@ body,
 .tg-sidebar-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   padding: 10px 12px 8px;
+}
+
+.tg-sidebar-head .icon-btn {
+  width: 34px;
+  height: 34px;
 }
 
 .tg-search-pill {
   flex: 1;
-  height: 38px;
+  min-width: 0;
+  height: 36px;
   border-radius: 99px;
   background: var(--bg-panel-alt);
   border: 1.5px solid transparent;
