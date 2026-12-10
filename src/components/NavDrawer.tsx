@@ -3,12 +3,14 @@ import {
   CreditCard,
   LogOut,
   Moon,
+  Phone,
   Receipt,
   Settings,
   ShieldCheck,
   Smartphone,
   Sun,
   Users,
+  Video,
   Wallet,
   X,
 } from 'lucide-react';
@@ -24,6 +26,7 @@ interface Props {
   onToggleTheme: () => void;
   onOpenSaved: () => void;
   onFocusChats: () => void;
+  onOpenCalls: () => void;
   onOpenSettings: () => void;
   onOpenPrivacy: () => void;
   onServiceToast: (msg: string) => void;
@@ -39,6 +42,7 @@ export function NavDrawer({
   onToggleTheme,
   onOpenSaved,
   onFocusChats,
+  onOpenCalls,
   onOpenSettings,
   onOpenPrivacy,
   onServiceToast,
@@ -94,6 +98,18 @@ export function NavDrawer({
           >
             <Users size={19} />
             <span>همه گفتگوها</span>
+          </button>
+
+          <button
+            className="tg-nav-item"
+            onClick={() => {
+              onClose();
+              onOpenCalls();
+            }}
+          >
+            <Phone size={19} />
+            <span>تماس‌ها و ملاقات (meet.bale.ai)</span>
+            <Video size={14} style={{ marginRight: 'auto', opacity: 0.7 }} />
           </button>
 
           <button

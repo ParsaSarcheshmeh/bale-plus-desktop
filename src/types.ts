@@ -124,3 +124,25 @@ export interface StoredSession {
   theme: 'light' | 'dark' | string;
   prefs: AppPreferences;
 }
+
+export interface CallSessionPayload {
+  call_id: string;
+  room: string;
+  token: string;
+  url: string;
+  link: string;
+  video: boolean;
+  is_group: boolean;
+  title: string;
+  peer_chat_id: string;
+}
+
+export interface CallLogSummary {
+  call_id: string;
+  peer_chat_id: string;
+  title: string;
+  duration: number;
+  time: string;
+  is_group: boolean;
+  link: string;
+}

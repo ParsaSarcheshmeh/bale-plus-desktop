@@ -106,6 +106,19 @@ impl ProtoWriter {
         inner.write_varint(val as u64);
         self.write_bytes(field, &inner.into_bytes());
     }
+
+    pub fn write_int64_value(&mut self, field: u32, val: i64) {
+        let mut inner = ProtoWriter::new();
+        inner.write_tag(1, 0);
+        inner.write_varint(val as u64);
+        self.write_bytes(field, &inner.into_bytes());
+    }
+
+    pub fn write_string_value(&mut self, field: u32, val: &str) {
+        let mut inner = ProtoWriter::new();
+        inner.write_string(1, val);
+        self.write_bytes(field, &inner.into_bytes());
+    }
 }
 
 pub struct ProtoReader<'a> {
@@ -2232,4 +2245,349 @@ mod tests {
         assert_eq!(saw_date, Some(1_700_000_000_000));
         assert_eq!(saw_limit, Some(50));
     }
+
+    #[test]
+    fn meet_protos_roundtrip_cleanly() {
+        // Test StartCall request encoding (field 6 = liveKitCall)
+        let req = encode_start_call_req(1, 12345, 99887766, 555111, true);
+        let mut r = ProtoReader::new(&req);
+        let mut got_video = false;
+        let mut got_peer_id = 0;
+        while let Ok(Some((f, v))) = r.next_field() {
+            if f == 6 {
+                if let ProtoField::Bytes(lk) = v {
+                    let mut lr = ProtoReader::new(lk);
+                    while let Ok(Some((lf, lv))) = lr.next_field() {
+                        match (lf, lv) {
+                            (1, ProtoField::Bytes(p)) => {
+                                let (_, pid, _) = decode_peer_struct(p);
+                                got_peer_id = pid;
+                            }
+                            (3, ProtoField::Varint(b)) => got_video = b != 0,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(got_peer_id, 12345);
+        assert!(got_video);
+
+        // Test decoding GroupCall response (used by StartGroupCall & GenerateCallLink)
+        let mut gc = ProtoWriter::new();
+        gc.write_int64(1, 777888999);
+        gc.write_string(2, "bale-room-abc");
+        gc.write_string(3, "eyJhbGciOi.lk.tok");
+        gc.write_string_value(4, "wss://meet.bale.ai");
+        gc.write_bool(5, true);
+        gc.write_int32(11, 2);
+        gc.write_string(12, "https://meet.bale.ai/abc-xyz");
+        gc.write_string(16, "جلسه تیمی بله");
+        let mut outer = ProtoWriter::new();
+        outer.write_bytes(1, &gc.into_bytes());
+
+        let parsed = decode_group_call_response(&outer.into_bytes());
+        assert_eq!(parsed.id, 777888999);
+        assert_eq!(parsed.room, "bale-room-abc");
+        assert_eq!(parsed.token, "eyJhbGciOi.lk.tok");
+        assert_eq!(parsed.url, "wss://meet.bale.ai");
+        assert_eq!(parsed.link, "https://meet.bale.ai/abc-xyz");
+        assert_eq!(parsed.title, "جلسه تیمی بله");
+        assert!(parsed.video);
+        assert_eq!(parsed.mode, 2);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DecodedCallInfo {
+    pub id: i64,
+    pub room: String,
+    pub token: String,
+    pub url: String,
+    pub video: bool,
+    pub link: String,
+    pub title: String,
+    pub mode: i32,
+    pub create_date: i64,
+    pub peer_type: i32,
+    pub peer_id: i32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DecodedCallLog {
+    pub call_id: i64,
+    pub peer_type: i32,
+    pub peer_id: i32,
+    pub initiator_id: i32,
+    pub duration: i64,
+    pub start_date: i64,
+    pub creation_date: i64,
+    pub title: String,
+    pub link: String,
+    pub is_group: bool,
+    pub is_public: bool,
+}
+
+pub fn decode_peer_struct(bytes: &[u8]) -> (i32, i32, i64) {
+    let mut pt = 0i32;
+    let mut pid = 0i32;
+    let mut hash = 0i64;
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (1, ProtoField::Varint(n)) => pt = n as i32,
+            (2, ProtoField::Varint(n)) => pid = n as i32,
+            (3, ProtoField::Varint(n)) => hash = n as i64,
+            _ => {}
+        }
+    }
+    (pt, pid, hash)
+}
+
+pub fn encode_peer_short(peer_type: i32, peer_id: i32) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_int32(1, peer_type);
+    w.write_int32(2, peer_id);
+    w.into_bytes()
+}
+
+pub fn encode_start_call_req(
+    peer_type: i32,
+    peer_id: i32,
+    access_hash: i64,
+    rid: i64,
+    video: bool,
+) -> Vec<u8> {
+    let mut lk = ProtoWriter::new();
+    lk.write_bytes(1, &encode_peer(peer_type, peer_id, access_hash));
+    lk.write_int64(2, rid);
+    lk.write_bool(3, video);
+    lk.write_bool_value(4, true);
+
+    let mut w = ProtoWriter::new();
+    w.write_bytes(6, &lk.into_bytes());
+    w.into_bytes()
+}
+
+pub fn encode_start_group_call_req(
+    peer_type: i32,
+    peer_id: i32,
+    rid: i64,
+    video: bool,
+    mode: i32,
+) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_bytes(1, &encode_peer_short(peer_type, peer_id));
+    w.write_int64(2, rid);
+    w.write_bool(3, video);
+    w.write_int32(4, mode);
+    w.into_bytes()
+}
+
+pub fn encode_join_group_call_req(call_id: i64, display_name: &str) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_int64(1, call_id);
+    if !display_name.trim().is_empty() {
+        w.write_string_value(2, display_name.trim());
+    }
+    w.into_bytes()
+}
+
+pub fn encode_leave_group_call_req(call_id: i64, end: bool) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_int64(1, call_id);
+    w.write_bool(2, end);
+    w.into_bytes()
+}
+
+pub fn encode_discard_call_req(call_id: i64, duration: i32, reason: i32) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_int64(1, call_id);
+    w.write_int32(2, duration);
+    w.write_int32(3, reason);
+    w.write_int32(4, 1);
+    w.into_bytes()
+}
+
+pub fn encode_generate_call_link_req(is_public: bool, call_id: Option<i64>) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_bool(1, is_public);
+    if let Some(cid) = call_id {
+        w.write_int64_value(2, cid);
+    }
+    w.into_bytes()
+}
+
+pub fn encode_get_call_link_details_req(session: &str) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_string(1, session);
+    w.into_bytes()
+}
+
+pub fn encode_get_group_call_req(peer_type: i32, peer_id: i32) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_bytes(1, &encode_peer_short(peer_type, peer_id));
+    w.into_bytes()
+}
+
+pub fn encode_get_call_logs_req(page_number: i64, page_size: i64) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_int64_value(1, page_number);
+    w.write_int64_value(2, page_size);
+    w.into_bytes()
+}
+
+pub fn encode_get_ongoing_calls_req() -> Vec<u8> {
+    Vec::new()
+}
+
+fn read_string_val_bytes(data: &[u8]) -> String {
+    let mut r = ProtoReader::new(data);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if f == 1 {
+            if let ProtoField::Bytes(b) = v {
+                return String::from_utf8_lossy(b).to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn read_int64_val_bytes(data: &[u8]) -> i64 {
+    let mut r = ProtoReader::new(data);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if f == 1 {
+            if let ProtoField::Varint(n) = v {
+                return n as i64;
+            }
+        }
+    }
+    0
+}
+
+fn decode_call_inner(data: &[u8]) -> DecodedCallInfo {
+    let mut out = DecodedCallInfo {
+        mode: 1,
+        ..Default::default()
+    };
+    let mut r = ProtoReader::new(data);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (1, ProtoField::Varint(n)) => out.id = n as i64,
+            (2, ProtoField::Bytes(b)) => out.token = String::from_utf8_lossy(b).to_string(),
+            (3, ProtoField::Bytes(b)) => out.room = String::from_utf8_lossy(b).to_string(),
+            (4, ProtoField::Bytes(b)) => out.url = read_string_val_bytes(b),
+            (5, ProtoField::Varint(n)) => out.video = n != 0,
+            (6, ProtoField::Varint(n)) => out.create_date = n as i64,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn decode_group_call_inner(data: &[u8]) -> DecodedCallInfo {
+    let mut out = DecodedCallInfo {
+        mode: 2,
+        ..Default::default()
+    };
+    let mut r = ProtoReader::new(data);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (1, ProtoField::Varint(n)) => out.id = n as i64,
+            (2, ProtoField::Bytes(b)) => out.room = String::from_utf8_lossy(b).to_string(),
+            (3, ProtoField::Bytes(b)) => out.token = String::from_utf8_lossy(b).to_string(),
+            (4, ProtoField::Bytes(b)) => out.url = read_string_val_bytes(b),
+            (5, ProtoField::Varint(n)) => out.video = n != 0,
+            (6, ProtoField::Bytes(b)) => out.create_date = read_int64_val_bytes(b),
+            (9, ProtoField::Bytes(b)) => {
+                let (pt, pid, _) = decode_peer_struct(b);
+                out.peer_type = pt;
+                out.peer_id = pid;
+            }
+            (11, ProtoField::Varint(n)) => out.mode = n as i32,
+            (12, ProtoField::Bytes(b)) => out.link = String::from_utf8_lossy(b).to_string(),
+            (16, ProtoField::Bytes(b)) => out.title = String::from_utf8_lossy(b).to_string(),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn decode_start_call_response(data: &[u8]) -> DecodedCallInfo {
+    let mut r = ProtoReader::new(data);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if f == 1 {
+            if let ProtoField::Bytes(b) = v {
+                return decode_call_inner(b);
+            }
+        }
+    }
+    decode_call_inner(data)
+}
+
+pub fn decode_group_call_response(data: &[u8]) -> DecodedCallInfo {
+    let mut r = ProtoReader::new(data);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if f == 1 {
+            if let ProtoField::Bytes(b) = v {
+                return decode_group_call_inner(b);
+            }
+        }
+    }
+    decode_group_call_inner(data)
+}
+
+pub fn decode_get_ongoing_calls_response(data: &[u8]) -> Vec<DecodedCallInfo> {
+    let mut list = Vec::new();
+    let mut r = ProtoReader::new(data);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if f == 1 {
+            if let ProtoField::Bytes(b) = v {
+                let item = decode_group_call_inner(b);
+                if item.id != 0 || !item.room.is_empty() || !item.link.is_empty() {
+                    list.push(item);
+                }
+            }
+        }
+    }
+    list
+}
+
+pub fn decode_get_call_logs_response(data: &[u8]) -> Vec<DecodedCallLog> {
+    let mut logs = Vec::new();
+    let mut r = ProtoReader::new(data);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if f == 1 {
+            if let ProtoField::Bytes(b) = v {
+                let mut item = DecodedCallLog::default();
+                let mut ir = ProtoReader::new(b);
+                while let Ok(Some((cf, cv))) = ir.next_field() {
+                    match (cf, cv) {
+                        (1, ProtoField::Bytes(pb)) => {
+                            let (_, pid, _) = decode_peer_struct(pb);
+                            item.initiator_id = pid;
+                        }
+                        (2, ProtoField::Bytes(pb)) => {
+                            let (pt, pid, _) = decode_peer_struct(pb);
+                            item.peer_type = pt;
+                            item.peer_id = pid;
+                        }
+                        (4, ProtoField::Varint(n)) => item.duration = n as i64,
+                        (5, ProtoField::Varint(n)) => item.start_date = n as i64,
+                        (8, ProtoField::Bytes(_)) | (11, ProtoField::Bytes(_)) => item.is_group = true,
+                        (10, ProtoField::Bytes(cb)) => item.call_id = read_int64_val_bytes(cb),
+                        (12, ProtoField::Bytes(sb)) => item.title = String::from_utf8_lossy(sb).to_string(),
+                        (13, ProtoField::Bytes(sb)) => item.link = String::from_utf8_lossy(sb).to_string(),
+                        (14, ProtoField::Varint(n)) => item.is_public = n != 0,
+                        (16, ProtoField::Varint(n)) => item.creation_date = n as i64,
+                        _ => {}
+                    }
+                }
+                if item.call_id != 0 || item.peer_id != 0 || !item.link.is_empty() {
+                    logs.push(item);
+                }
+            }
+        }
+    }
+    logs
 }

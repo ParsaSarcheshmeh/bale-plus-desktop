@@ -10,6 +10,7 @@ pub const ALLOWED_BALE_HOSTS: &[&str] = &[
     "beta-ws.bale.ai",
     "maviz-ws.bale.ai",
     "web.bale.ai",
+    "meet.bale.ai",
     "bale.ai",
     "assets.bale.ai",
     "tapi.bale.ai",

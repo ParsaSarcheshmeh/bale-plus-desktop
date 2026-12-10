@@ -1,8 +1,11 @@
-use crate::bale_client::{AuthStepResponse, BaleEngine, ChatDialog, ChatMessage, MediaPayload};
+use crate::bale_client::{
+    AuthStepResponse, BaleEngine, CallLogSummary, CallSessionPayload, ChatDialog, ChatMessage,
+    MediaPayload,
+};
 use crate::privacy::PrivacySnapshot;
 use crate::storage::{self, AppPreferences, StoredSession};
 use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 pub struct AppState {
     pub engine: Arc<BaleEngine>,
@@ -399,6 +402,93 @@ pub async fn save_theme_pref(state: State<'_, AppState>, theme: String) -> Resul
     let mut s = state.engine.session.lock().await;
     s.theme = theme;
     storage::save_session(&s)
+}
+
+#[tauri::command]
+pub async fn start_bale_call(
+    state: State<'_, AppState>,
+    chat_id: String,
+    video: bool,
+) -> Result<CallSessionPayload, String> {
+    state.engine.start_call(&chat_id, video).await
+}
+
+#[tauri::command]
+pub async fn join_bale_group_call(
+    state: State<'_, AppState>,
+    call_id: String,
+) -> Result<CallSessionPayload, String> {
+    state.engine.join_group_call(&call_id).await
+}
+
+#[tauri::command]
+pub async fn end_bale_call(
+    state: State<'_, AppState>,
+    call_id: String,
+    duration_secs: i32,
+    is_group: bool,
+    end_group: bool,
+) -> Result<(), String> {
+    state
+        .engine
+        .end_call(&call_id, duration_secs, is_group, end_group)
+        .await
+}
+
+#[tauri::command]
+pub async fn generate_bale_meet_link(
+    state: State<'_, AppState>,
+    call_id: Option<String>,
+) -> Result<CallSessionPayload, String> {
+    state.engine.generate_meet_link(call_id).await
+}
+
+#[tauri::command]
+pub async fn join_bale_meet_link(
+    state: State<'_, AppState>,
+    link_or_slug: String,
+) -> Result<CallSessionPayload, String> {
+    state.engine.resolve_and_join_meet_link(&link_or_slug).await
+}
+
+#[tauri::command]
+pub async fn get_bale_ongoing_calls(
+    state: State<'_, AppState>,
+) -> Result<Vec<CallSessionPayload>, String> {
+    state.engine.get_ongoing_calls().await
+}
+
+#[tauri::command]
+pub async fn get_bale_call_logs(
+    state: State<'_, AppState>,
+) -> Result<Vec<CallLogSummary>, String> {
+    state.engine.get_call_logs().await
+}
+
+#[tauri::command]
+pub async fn open_bale_meet_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    meet_url: String,
+) -> Result<(), String> {
+    let raw = if meet_url.trim().is_empty() {
+        "https://meet.bale.ai".to_string()
+    } else if meet_url.trim().starts_with("http") {
+        meet_url.trim().to_string()
+    } else {
+        format!("https://meet.bale.ai/{}", meet_url.trim().trim_start_matches('/'))
+    };
+    let checked = state.engine.firewall.check_url(&raw)?;
+    if let Some(existing) = app.get_webview_window("bale-meet") {
+        let _ = existing.destroy();
+    }
+    tauri::WebviewWindowBuilder::new(&app, "bale-meet", tauri::WebviewUrl::External(checked))
+        .title("ملاقات بله — Bale Meet")
+        .inner_size(1060.0, 720.0)
+        .center()
+        .build()
+        .map_err(|e| format!("خطا در باز کردن پنجره meet.bale.ai: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]

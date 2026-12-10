@@ -68,6 +68,14 @@ pub fn run() {
             commands::clear_media_cache,
             commands::save_theme_pref,
             commands::wipe_local_data,
+            commands::start_bale_call,
+            commands::join_bale_group_call,
+            commands::end_bale_call,
+            commands::generate_bale_meet_link,
+            commands::join_bale_meet_link,
+            commands::get_bale_ongoing_calls,
+            commands::get_bale_call_logs,
+            commands::open_bale_meet_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bale Client");

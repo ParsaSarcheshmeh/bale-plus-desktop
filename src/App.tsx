@@ -17,6 +17,7 @@ import {
   Paperclip,
   Pause,
   Pencil,
+  Phone,
   Pin,
   Play,
   RefreshCw,
@@ -27,8 +28,11 @@ import {
   Smile,
   Trash2,
   UploadCloud,
+  Video,
   X,
 } from 'lucide-react';
+import { BaleCallOverlay } from './components/BaleCallOverlay';
+import { BaleCallsModal } from './components/BaleCallsModal';
 import { ChatInfoPanel } from './components/ChatInfoPanel';
 import { ContextMenu, type ContextMenuState } from './components/ContextMenu';
 import { ForwardModal } from './components/ForwardModal';
@@ -42,7 +46,7 @@ import { PrivacyDrawer } from './components/PrivacyDrawer';
 import { SettingsModal } from './components/SettingsModal';
 import { TitleBar } from './components/TitleBar';
 import { computeWallpaperStyle } from './utils/proceduralWallpaper';
-import type { ChatDialog, ChatMessage, PrivacySnapshot, StoredSession } from './types';
+import type { CallSessionPayload, ChatDialog, ChatMessage, PrivacySnapshot, StoredSession } from './types';
 
 const FOLDERS = [
   { id: 'all', label: 'همه' },
@@ -173,6 +177,8 @@ export function App() {
   const [locked, setLocked] = useState(false);
   const [pendingUrl, setPendingUrl] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null);
+  const [showCallsModal, setShowCallsModal] = useState(false);
+  const [activeCall, setActiveCall] = useState<CallSessionPayload | null>(null);
   const [toast, setToast] = useState<string>('');
 
   const scrollBoxRef = useRef<HTMLDivElement>(null);
@@ -873,7 +879,21 @@ export function App() {
     }
   };
 
+  const handleStartCall = async (chatId: string, video: boolean) => {
+    try {
+      const payload = await invoke<CallSessionPayload>('start_bale_call', { chatId, video });
+      setActiveCall(payload);
+    } catch (err) {
+      showToast(String(err));
+      setShowCallsModal(true);
+    }
+  };
+
   const handleOpenExternalLink = (url: string) => {
+    if (/^https?:\/\/meet\.bale\.ai(\/|$)/i.test(url.trim())) {
+      void invoke('open_bale_meet_window', { meetUrl: url.trim() }).catch((err) => showToast(String(err)));
+      return;
+    }
     if (session?.prefs.guard_links ?? true) {
       setPendingUrl(url);
     } else {
@@ -1095,6 +1115,20 @@ export function App() {
               </div>
 
               <div className="tg-header-actions">
+                <button
+                  className="icon-btn"
+                  onClick={() => void handleStartCall(activeChat.id, false)}
+                  title="تماس صوتی"
+                >
+                  <Phone size={17} />
+                </button>
+                <button
+                  className="icon-btn"
+                  onClick={() => void handleStartCall(activeChat.id, true)}
+                  title="تماس تصویری / ملاقات بله"
+                >
+                  <Video size={18} />
+                </button>
                 <button
                   className={`icon-btn ${chatSearchOpen ? 'is-on' : ''}`}
                   onClick={() => setChatSearchOpen((v) => !v)}
@@ -1631,6 +1665,7 @@ export function App() {
           setFolder('all');
           searchInputRef.current?.focus();
         }}
+        onOpenCalls={() => setShowCallsModal(true)}
         onOpenSettings={() => setShowSettings(true)}
         onOpenPrivacy={() => setShowPrivacy(true)}
         onServiceToast={showToast}
@@ -1720,6 +1755,24 @@ export function App() {
 
       {pendingUrl && (
         <LinkGuardModal rawUrl={pendingUrl} onClose={() => setPendingUrl(null)} onToast={showToast} />
+      )}
+
+      {showCallsModal && (
+        <BaleCallsModal
+          activeChat={activeChat}
+          onClose={() => setShowCallsModal(false)}
+          onJoinCallSession={(s) => setActiveCall(s)}
+          onStartChatCall={(cid, video) => void handleStartCall(cid, video)}
+          onToast={showToast}
+        />
+      )}
+
+      {activeCall && (
+        <BaleCallOverlay
+          callSession={activeCall}
+          onEnded={() => setActiveCall(null)}
+          onToast={showToast}
+        />
       )}
 
       {locked && (

@@ -1,12 +1,18 @@
 use crate::bale_proto::{
-    decode_auth_response, decode_get_nasim_file_url, decode_get_upload_url,
+    decode_auth_response, decode_get_call_logs_response, decode_get_nasim_file_url,
+    decode_get_ongoing_calls_response, decode_get_upload_url, decode_group_call_response,
     decode_load_dialogs_response, decode_load_groups_response, decode_load_history_response,
-    decode_load_users_response, decode_start_phone_auth, decode_ws_frame,
-    encode_get_nasim_file_url, encode_get_upload_url, encode_load_dialogs, encode_load_groups,
-    encode_load_history, encode_load_history_at, encode_load_users, encode_reaction,
-    encode_send_document_message, encode_send_text_message, encode_start_phone_auth,
+    decode_load_users_response, decode_start_call_response, decode_start_phone_auth,
+    decode_ws_frame, encode_discard_call_req, encode_generate_call_link_req,
+    encode_get_call_link_details_req, encode_get_call_logs_req, encode_get_nasim_file_url,
+    encode_get_ongoing_calls_req, encode_get_upload_url,
+    encode_join_group_call_req, encode_leave_group_call_req, encode_load_dialogs,
+    encode_load_groups, encode_load_history, encode_load_history_at, encode_load_users,
+    encode_reaction, encode_send_document_message, encode_send_text_message,
+    encode_start_call_req, encode_start_group_call_req, encode_start_phone_auth,
     encode_validate_code, encode_validate_password, encode_ws_rpc_envelope, frame_grpc_web,
-    unframe_grpc_web, DecodedEntity, WsFrameKind, BALE_CLIENT_HELLO, BALE_SERVER_HELLO,
+    unframe_grpc_web, DecodedCallInfo, DecodedEntity, WsFrameKind, BALE_CLIENT_HELLO,
+    BALE_SERVER_HELLO,
 };
 use crate::privacy::PrivacyFirewall;
 use crate::storage::{self, AppPreferences, StoredSession};
@@ -1613,6 +1619,276 @@ impl BaleEngine {
         storage::save_session(&s)?;
         Ok(s.clone())
     }
+
+    fn call_payload_from_decoded(
+        info: DecodedCallInfo,
+        is_group: bool,
+        fallback_title: String,
+        peer_chat_id: String,
+    ) -> CallSessionPayload {
+        let link = if !info.link.trim().is_empty() {
+            info.link
+        } else if !info.room.trim().is_empty() {
+            format!("https://meet.bale.ai/{}", info.room)
+        } else {
+            "https://meet.bale.ai".to_string()
+        };
+        let title = if !info.title.trim().is_empty() {
+            info.title
+        } else {
+            fallback_title
+        };
+        CallSessionPayload {
+            call_id: info.id.to_string(),
+            room: info.room,
+            token: info.token,
+            url: info.url,
+            link,
+            video: info.video,
+            is_group,
+            title,
+            peer_chat_id,
+        }
+    }
+
+    pub async fn start_call(&self, chat_id: &str, video: bool) -> Result<CallSessionPayload, String> {
+        let mode = self.session.lock().await.mode.clone();
+        if mode != "user" {
+            return Err("تماس مستقیم نیازمند ورود با حساب کاربری بله است؛ از پنجره meet.bale.ai یا ورود کاربر استفاده کنید".to_string());
+        }
+        let (peer_type, peer_id, access_hash) = parse_peer_id(chat_id)?;
+        let title = self
+            .peer_names
+            .lock()
+            .await
+            .get(&(peer_type, peer_id))
+            .cloned()
+            .or_else(|| None)
+            .unwrap_or_else(|| "تماس بله".to_string());
+        let rid = (chrono::Utc::now().timestamp_millis() * 1000) + (rand::random::<u16>() as i64);
+
+        if peer_type == 1 {
+            let req = encode_start_call_req(peer_type, peer_id, access_hash, rid, video);
+            let resp = self
+                .ws_call("bale.meet.v1.Meet", "StartCall", req)
+                .await?;
+            let info = decode_start_call_response(&resp);
+            Ok(Self::call_payload_from_decoded(info, false, title, chat_id.to_string()))
+        } else {
+            let req = encode_start_group_call_req(peer_type, peer_id, rid, video, 2);
+            let resp = self
+                .ws_call("bale.meet.v1.Meet", "StartGroupCall", req)
+                .await?;
+            let info = decode_group_call_response(&resp);
+            Ok(Self::call_payload_from_decoded(info, true, title, chat_id.to_string()))
+        }
+    }
+
+    pub async fn join_group_call(&self, call_id_str: &str) -> Result<CallSessionPayload, String> {
+        let mode = self.session.lock().await.mode.clone();
+        if mode != "user" {
+            return Err("برای پیوستن به تماس گروهی درون‌برنامه‌ای با حساب کاربری وارد شوید".to_string());
+        }
+        let cid: i64 = call_id_str
+            .trim()
+            .parse()
+            .map_err(|_| "شناسه تماس نامعتبر است".to_string())?;
+        let display = self
+            .session
+            .lock()
+            .await
+            .display_name
+            .clone()
+            .unwrap_or_else(|| "کاربر بله".to_string());
+        let req = encode_join_group_call_req(cid, &display);
+        let resp = self
+            .ws_call("bale.meet.v1.Meet", "JoinGroupCall", req)
+            .await?;
+        let info = decode_group_call_response(&resp);
+        Ok(Self::call_payload_from_decoded(
+            info,
+            true,
+            "تماس گروهی بله".to_string(),
+            String::new(),
+        ))
+    }
+
+    pub async fn end_call(
+        &self,
+        call_id_str: &str,
+        duration_secs: i32,
+        is_group: bool,
+        end_group: bool,
+    ) -> Result<(), String> {
+        let mode = self.session.lock().await.mode.clone();
+        if mode != "user" {
+            return Ok(());
+        }
+        let Ok(cid) = call_id_str.trim().parse::<i64>() else {
+            return Ok(());
+        };
+        if cid == 0 {
+            return Ok(());
+        }
+        if is_group {
+            let req = encode_leave_group_call_req(cid, end_group);
+            self.ws_call("bale.meet.v1.Meet", "LeaveGroupCall", req)
+                .await?;
+        } else {
+            let req = encode_discard_call_req(cid, duration_secs.max(0), 3);
+            self.ws_call("bale.meet.v1.Meet", "DiscardCall", req)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn generate_meet_link(&self, call_id_opt: Option<String>) -> Result<CallSessionPayload, String> {
+        let mode = self.session.lock().await.mode.clone();
+        if mode != "user" {
+            return Err("ساخت لینک اختصاصی meet.bale.ai نیازمند ورود با شماره موبایل است؛ با دکمه «باز کردن meet.bale.ai» می‌توانید مهمان شوید".to_string());
+        }
+        let cid = call_id_opt.and_then(|s| s.trim().parse::<i64>().ok());
+        let req = encode_generate_call_link_req(true, cid);
+        let resp = self
+            .ws_call("bale.meet.v1.Meet", "GenerateCallLink", req)
+            .await?;
+        let info = decode_group_call_response(&resp);
+        Ok(Self::call_payload_from_decoded(
+            info,
+            true,
+            "جلسه ویدیویی بله (Meet)".to_string(),
+            String::new(),
+        ))
+    }
+
+    pub async fn resolve_and_join_meet_link(&self, link_or_slug: &str) -> Result<CallSessionPayload, String> {
+        let mode = self.session.lock().await.mode.clone();
+        if mode != "user" {
+            return Err("ورود مستقیم درون‌برنامه‌ای نیازمند نشست کاربری است؛ لینک را در پنجره meet.bale.ai باز کنید".to_string());
+        }
+        let slug = link_or_slug
+            .trim()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if slug.is_empty() {
+            return Err("لینک یا شناسه جلسه meet.bale.ai وارد نشده است".to_string());
+        }
+        let req = encode_get_call_link_details_req(slug);
+        let resp = self
+            .ws_call("bale.meet.v1.Meet", "GetCallLinkDetails", req)
+            .await?;
+        let details = decode_group_call_response(&resp);
+        if details.id != 0 && details.token.is_empty() {
+            let joined = self.join_group_call(&details.id.to_string()).await?;
+            return Ok(joined);
+        }
+        Ok(Self::call_payload_from_decoded(
+            details,
+            true,
+            "جلسه meet.bale.ai".to_string(),
+            String::new(),
+        ))
+    }
+
+    pub async fn get_ongoing_calls(&self) -> Result<Vec<CallSessionPayload>, String> {
+        let mode = self.session.lock().await.mode.clone();
+        if mode != "user" {
+            return Ok(vec![]);
+        }
+        let req = encode_get_ongoing_calls_req();
+        let resp = self
+            .ws_call("bale.meet.v1.Meet", "GetOngoingCalls", req)
+            .await?;
+        let names = self.peer_names.lock().await;
+        let list = decode_get_ongoing_calls_response(&resp)
+            .into_iter()
+            .map(|c| {
+                let fallback = names
+                    .get(&(c.peer_type, c.peer_id))
+                    .cloned()
+                    .unwrap_or_else(|| "تماس فعال".to_string());
+                let chat_id = if c.peer_id != 0 {
+                    format!("{}:{}", c.peer_type.max(1), c.peer_id)
+                } else {
+                    String::new()
+                };
+                Self::call_payload_from_decoded(c, true, fallback, chat_id)
+            })
+            .collect();
+        Ok(list)
+    }
+
+    pub async fn get_call_logs(&self) -> Result<Vec<CallLogSummary>, String> {
+        let mode = self.session.lock().await.mode.clone();
+        if mode != "user" {
+            return Ok(vec![]);
+        }
+        let req = encode_get_call_logs_req(1, 30);
+        let resp = self
+            .ws_call("bale.meet.v1.Meet", "GetCallLogs", req)
+            .await?;
+        let names = self.peer_names.lock().await;
+        let hashes = self.peer_hashes.lock().await;
+        let logs = decode_get_call_logs_response(&resp)
+            .into_iter()
+            .map(|l| {
+                let pt = if l.peer_type == 0 { 1 } else { l.peer_type };
+                let pid = if l.peer_id != 0 { l.peer_id } else { l.initiator_id };
+                let title = if !l.title.trim().is_empty() {
+                    l.title
+                } else {
+                    names
+                        .get(&(pt, pid))
+                        .or_else(|| names.get(&(1, pid)))
+                        .cloned()
+                        .unwrap_or_else(|| format!("کاربر {pid}"))
+                };
+                let hash = hashes.get(&(pt, pid)).copied().unwrap_or(1);
+                let peer_chat_id = if pid != 0 {
+                    format!("{pt}:{pid}:{hash}")
+                } else {
+                    String::new()
+                };
+                CallLogSummary {
+                    call_id: l.call_id.to_string(),
+                    peer_chat_id,
+                    title,
+                    duration: l.duration,
+                    time: format_bale_time(if l.start_date > 0 { l.start_date } else { l.creation_date }),
+                    is_group: l.is_group,
+                    link: l.link,
+                }
+            })
+            .collect();
+        Ok(logs)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallSessionPayload {
+    pub call_id: String,
+    pub room: String,
+    pub token: String,
+    pub url: String,
+    pub link: String,
+    pub video: bool,
+    pub is_group: bool,
+    pub title: String,
+    pub peer_chat_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallLogSummary {
+    pub call_id: String,
+    pub peer_chat_id: String,
+    pub title: String,
+    pub duration: i64,
+    pub time: String,
+    pub is_group: bool,
+    pub link: String,
 }
 
 fn pick_avatar_color(id: i32) -> String {
