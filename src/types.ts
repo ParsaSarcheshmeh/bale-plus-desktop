@@ -1,3 +1,23 @@
+export interface MediaAttachment {
+  kind: 'photo' | 'video' | 'voice' | 'audio' | 'gif' | 'sticker' | 'document' | string;
+  file_id: string;
+  access_hash: string;
+  storage_version?: number | null;
+  file_size: number;
+  file_name: string;
+  mime_type: string;
+  thumb_data_url?: string | null;
+  width?: number | null;
+  height?: number | null;
+  duration_secs?: number | null;
+}
+
+export interface MediaPayload {
+  data_url: string;
+  mime_type: string;
+  byte_len: number;
+}
+
 export interface ReactionItem {
   emoji: string;
   count: number;
@@ -15,6 +35,7 @@ export interface ChatMessage {
   reactions: ReactionItem[];
   is_voice: boolean;
   voice_duration?: string | null;
+  media?: MediaAttachment | null;
 }
 
 export interface ChatDialog {
@@ -59,6 +80,17 @@ export interface PrivacySnapshot {
   strip_fingerprints: boolean;
 }
 
+export interface AppPreferences {
+  accent_color: string;
+  wallpaper: 'clean' | 'lines' | 'grid' | 'mint' | string;
+  font_size: number;
+  bubble_radius: number;
+  compact_mode: boolean;
+  auto_load_media: boolean;
+  send_on_enter: boolean;
+  sound_enabled: boolean;
+}
+
 export interface StoredSession {
   mode: string;
   phone: string;
@@ -70,4 +102,5 @@ export interface StoredSession {
   ghost_mode: boolean;
   strip_fingerprints: boolean;
   theme: 'light' | 'dark' | string;
+  prefs: AppPreferences;
 }

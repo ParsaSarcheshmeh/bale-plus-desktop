@@ -13,6 +13,8 @@ pub const ALLOWED_BALE_HOSTS: &[&str] = &[
     "bale.ai",
     "assets.bale.ai",
     "tapi.bale.ai",
+    "ble.ir",
+    "cdn.ir",
 ];
 
 /// Telemetry, analytics, crash-reporting, and ad SDK hosts observed in Bale Web
@@ -223,6 +225,7 @@ mod tests {
             .is_ok());
         assert!(fw.check_url("wss://next-ws.bale.ai/ws/").is_ok());
         assert!(fw.check_url("https://tapi.bale.ai/bot123/getMe").is_ok());
+        assert!(fw.check_url("https://nasim.ble.ir/file/12345").is_ok());
     }
 
     #[test]

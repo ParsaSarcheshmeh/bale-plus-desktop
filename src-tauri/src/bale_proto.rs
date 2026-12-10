@@ -1,6 +1,7 @@
 //! Pure-Rust Protobuf wire codec, gRPC-Web framer, and Bale WebSocket Envelope codec.
 #![allow(dead_code)]
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const BALE_CLIENT_HELLO: [u8; 6] = [0x1A, 0x04, 0x08, 0x01, 0x10, 0x01];
@@ -96,6 +97,13 @@ impl ProtoWriter {
         let mut inner = ProtoWriter::new();
         inner.write_tag(1, 0);
         inner.write_varint(if val { 1 } else { 0 });
+        self.write_bytes(field, &inner.into_bytes());
+    }
+
+    pub fn write_int32_value(&mut self, field: u32, val: i32) {
+        let mut inner = ProtoWriter::new();
+        inner.write_tag(1, 0);
+        inner.write_varint(val as u64);
         self.write_bytes(field, &inner.into_bytes());
     }
 }
@@ -273,7 +281,12 @@ pub fn encode_ws_rpc_envelope(service: &str, method: &str, request: &[u8], seq: 
     env.into_bytes()
 }
 
-pub fn decode_ws_server_frame(frame: &[u8]) -> Option<(u32, Vec<u8>)> {
+pub enum WsFrameKind {
+    RpcReply { seq: u32, payload: Vec<u8> },
+    ServerPush { raw: Vec<u8> },
+}
+
+pub fn decode_ws_frame(frame: &[u8]) -> Option<WsFrameKind> {
     let mut r = ProtoReader::new(frame);
     while let Ok(Some((field, val))) = r.next_field() {
         if field == 1 {
@@ -289,12 +302,16 @@ pub fn decode_ws_server_frame(frame: &[u8]) -> Option<(u32, Vec<u8>)> {
                     }
                 }
                 if seq > 0 {
-                    return Some((seq, resp));
+                    return Some(WsFrameKind::RpcReply { seq, payload: resp });
                 }
             }
         }
     }
-    None
+    if !frame.is_empty() && frame != BALE_SERVER_HELLO {
+        Some(WsFrameKind::ServerPush { raw: frame.to_vec() })
+    } else {
+        None
+    }
 }
 
 pub const BALE_WEB_APP_ID: i32 = 4;
@@ -366,6 +383,30 @@ fn decode_string_value(bytes: &[u8]) -> String {
         }
     }
     String::new()
+}
+
+fn decode_int32_value(bytes: &[u8]) -> Option<i32> {
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if f == 1 {
+            if let ProtoField::Varint(n) = v {
+                return Some(n as i32);
+            }
+        }
+    }
+    None
+}
+
+fn decode_int64_value(bytes: &[u8]) -> Option<i64> {
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        if f == 1 {
+            if let ProtoField::Varint(n) = v {
+                return Some(n as i64);
+            }
+        }
+    }
+    None
 }
 
 pub fn decode_auth_response(bytes: &[u8]) -> Result<AuthSuccessResult, String> {
@@ -471,6 +512,167 @@ pub fn encode_reaction(peer_type: i32, peer_id: i32, access_hash: i64, rid: i64,
     w.into_bytes()
 }
 
+/// Encodes `ai.bale.server.Files/GetNasimFileUrl` request.
+pub fn encode_get_nasim_file_url(file_id: i64, access_hash: i64, storage_version: Option<i32>) -> Vec<u8> {
+    let mut loc = ProtoWriter::new();
+    loc.write_int64(1, file_id);
+    loc.write_int64(2, access_hash);
+    if let Some(sv) = storage_version {
+        loc.write_int32_value(3, sv);
+    }
+    let mut req = ProtoWriter::new();
+    req.write_bytes(1, &loc.into_bytes());
+    req.into_bytes()
+}
+
+#[derive(Debug, Default)]
+pub struct DecodedFileUrl {
+    pub url: String,
+    pub unsigned_url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+pub fn decode_get_nasim_file_url(bytes: &[u8]) -> DecodedFileUrl {
+    let mut out = DecodedFileUrl::default();
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((1, ProtoField::Bytes(furl)))) = r.next_field() {
+        let mut fr = ProtoReader::new(furl);
+        while let Ok(Some((f, v))) = fr.next_field() {
+            match (f, v) {
+                (2, ProtoField::Bytes(b)) => out.url = String::from_utf8_lossy(b).to_string(),
+                (5, ProtoField::Bytes(b)) => out.unsigned_url = decode_string_value(b),
+                (6, ProtoField::Bytes(hb)) => {
+                    let mut hr = ProtoReader::new(hb);
+                    let (mut k, mut val) = (String::new(), String::new());
+                    while let Ok(Some((hf, hv))) = hr.next_field() {
+                        match (hf, hv) {
+                            (1, ProtoField::Bytes(b)) => k = String::from_utf8_lossy(b).to_string(),
+                            (2, ProtoField::Bytes(b)) => val = String::from_utf8_lossy(b).to_string(),
+                            _ => {}
+                        }
+                    }
+                    if !k.is_empty() {
+                        out.headers.push((k, val));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Encodes `ai.bale.server.Files/GetNasimFileUploadUrl` request.
+pub fn encode_get_upload_url(
+    size: i32,
+    crc: i64,
+    uid: i64,
+    name: &str,
+    mime_type: &str,
+    peer_type: i32,
+    peer_id: i32,
+    access_hash: i64,
+) -> Vec<u8> {
+    let mut ex_peer = ProtoWriter::new();
+    ex_peer.write_int32(1, peer_type);
+    ex_peer.write_int32(2, peer_id);
+    ex_peer.write_int64(3, access_hash);
+
+    let mut req = ProtoWriter::new();
+    req.write_int32(1, size);
+    req.write_int64(2, crc);
+    req.write_int64(3, uid);
+    req.write_string(4, name);
+    req.write_string(5, mime_type);
+    req.write_bytes(6, &ex_peer.into_bytes());
+    req.into_bytes()
+}
+
+#[derive(Debug, Default)]
+pub struct DecodedUploadUrl {
+    pub file_id: i64,
+    pub url: String,
+    pub duplicate: bool,
+}
+
+pub fn decode_get_upload_url(bytes: &[u8]) -> DecodedUploadUrl {
+    let mut out = DecodedUploadUrl::default();
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (1, ProtoField::Varint(id)) => out.file_id = id as i64,
+            (2, ProtoField::Bytes(b)) => out.url = String::from_utf8_lossy(b).to_string(),
+            (3, ProtoField::Varint(d)) => out.duplicate = d != 0,
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn encode_send_document_message(
+    peer_type: i32,
+    peer_id: i32,
+    access_hash: i64,
+    rid: i64,
+    file_id: i64,
+    file_size: i32,
+    name: &str,
+    mime_type: &str,
+    caption: &str,
+) -> Vec<u8> {
+    let mut media = ProtoWriter::new();
+    media.write_int64(1, file_id);
+    media.write_int64(2, 0);
+    media.write_int32(3, file_size);
+    media.write_string(4, name);
+    media.write_string(5, mime_type);
+    if !caption.is_empty() {
+        let mut cap = ProtoWriter::new();
+        cap.write_string(1, caption);
+        media.write_bytes(8, &cap.into_bytes());
+    }
+    if mime_type.starts_with("image/") {
+        let mut photo = ProtoWriter::new();
+        photo.write_int32(1, 800);
+        photo.write_int32(2, 600);
+        let mut ext = ProtoWriter::new();
+        ext.write_bytes(1, &photo.into_bytes());
+        media.write_bytes(7, &ext.into_bytes());
+    }
+
+    let mut msg = ProtoWriter::new();
+    msg.write_bytes(4, &media.into_bytes());
+
+    let peer_bytes = encode_peer(peer_type, peer_id, access_hash);
+    let mut w = ProtoWriter::new();
+    w.write_bytes(1, &peer_bytes);
+    w.write_int64(2, rid);
+    w.write_bytes(3, &msg.into_bytes());
+    w.write_bytes(6, &peer_bytes);
+    w.into_bytes()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DecodedMedia {
+    pub kind: String, // "photo" | "video" | "voice" | "audio" | "gif" | "sticker" | "document"
+    pub file_id: i64,
+    pub access_hash: i64,
+    pub storage_version: Option<i32>,
+    pub file_size: i32,
+    pub file_name: String,
+    pub mime_type: String,
+    pub thumb_data_url: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub duration_secs: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DecodedReaction {
+    pub code: String,
+    pub count: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DecodedEntity {
     pub id: i32,
@@ -496,39 +698,220 @@ pub struct DecodedHistoryMsg {
     pub rid: i64,
     pub date: i64,
     pub text: String,
+    pub reply_to: Option<String>,
+    pub reactions: Vec<DecodedReaction>,
+    pub media: Option<DecodedMedia>,
 }
 
-fn decode_message_text(msg_bytes: &[u8]) -> String {
+fn decode_file_location(bytes: &[u8]) -> (i64, i64, Option<i32>) {
+    let mut r = ProtoReader::new(bytes);
+    let (mut id, mut hash, mut sv) = (0i64, 0i64, None);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (1, ProtoField::Varint(n)) => id = n as i64,
+            (2, ProtoField::Varint(n)) => hash = n as i64,
+            (3, ProtoField::Bytes(b)) => sv = decode_int32_value(b),
+            _ => {}
+        }
+    }
+    (id, hash, sv)
+}
+
+fn decode_image_location(bytes: &[u8]) -> (i64, i64, Option<i32>, i32, i32, i32) {
+    let mut r = ProtoReader::new(bytes);
+    let (mut id, mut hash, mut sv, mut w, mut h, mut sz) = (0i64, 0i64, None, 0, 0, 0);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (1, ProtoField::Bytes(fl)) => (id, hash, sv) = decode_file_location(fl),
+            (2, ProtoField::Varint(n)) => w = n as i32,
+            (3, ProtoField::Varint(n)) => h = n as i32,
+            (4, ProtoField::Varint(n)) => sz = n as i32,
+            _ => {}
+        }
+    }
+    (id, hash, sv, w, h, sz)
+}
+
+fn decode_media_struct(bytes: &[u8]) -> (String, DecodedMedia) {
+    let mut m = DecodedMedia {
+        kind: "document".to_string(),
+        ..Default::default()
+    };
+    let mut caption = String::new();
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (1, ProtoField::Varint(id)) => m.file_id = id as i64,
+            (2, ProtoField::Varint(h)) => m.access_hash = h as i64,
+            (3, ProtoField::Varint(sz)) => m.file_size = sz as i32,
+            (4, ProtoField::Bytes(b)) => m.file_name = String::from_utf8_lossy(b).to_string(),
+            (5, ProtoField::Bytes(b)) => m.mime_type = String::from_utf8_lossy(b).to_string(),
+            (6, ProtoField::Bytes(tb)) => {
+                let mut tr = ProtoReader::new(tb);
+                while let Ok(Some((tf, tv))) = tr.next_field() {
+                    if tf == 3 {
+                        if let ProtoField::Bytes(raw_thumb) = tv {
+                            if !raw_thumb.is_empty() {
+                                m.thumb_data_url =
+                                    Some(format!("data:image/jpeg;base64,{}", B64.encode(raw_thumb)));
+                            }
+                        }
+                    }
+                }
+            }
+            (7, ProtoField::Bytes(ext_b)) => {
+                let mut er = ProtoReader::new(ext_b);
+                while let Ok(Some((ef, ev))) = er.next_field() {
+                    if let ProtoField::Bytes(sub) = ev {
+                        let mut sr = ProtoReader::new(sub);
+                        match ef {
+                            1 => {
+                                m.kind = "photo".to_string();
+                                while let Ok(Some((sf, ProtoField::Varint(n)))) = sr.next_field() {
+                                    if sf == 1 { m.width = Some(n as i32); }
+                                    if sf == 2 { m.height = Some(n as i32); }
+                                }
+                            }
+                            2 => {
+                                m.kind = "video".to_string();
+                                while let Ok(Some((sf, ProtoField::Varint(n)))) = sr.next_field() {
+                                    if sf == 1 { m.width = Some(n as i32); }
+                                    if sf == 2 { m.height = Some(n as i32); }
+                                    if sf == 3 { m.duration_secs = Some(n as i32); }
+                                }
+                            }
+                            3 => {
+                                m.kind = "voice".to_string();
+                                while let Ok(Some((sf, ProtoField::Varint(n)))) = sr.next_field() {
+                                    if sf == 1 { m.duration_secs = Some(n as i32); }
+                                }
+                            }
+                            4 => m.kind = "gif".to_string(),
+                            5 => {
+                                m.kind = "audio".to_string();
+                                while let Ok(Some((sf, ProtoField::Varint(n)))) = sr.next_field() {
+                                    if sf == 1 { m.duration_secs = Some(n as i32); }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (8, ProtoField::Bytes(cap_b)) => {
+                let mut cr = ProtoReader::new(cap_b);
+                if let Ok(Some((1, ProtoField::Bytes(b)))) = cr.next_field() {
+                    caption = String::from_utf8_lossy(b).to_string();
+                }
+            }
+            (11, ProtoField::Bytes(sv_b)) => {
+                m.storage_version = decode_int32_value(sv_b);
+            }
+            _ => {}
+        }
+    }
+
+    if m.kind == "document" {
+        let lower_mime = m.mime_type.to_ascii_lowercase();
+        let lower_name = m.file_name.to_ascii_lowercase();
+        if lower_mime.starts_with("image/") || lower_name.ends_with(".jpg") || lower_name.ends_with(".png") || lower_name.ends_with(".webp") {
+            m.kind = "photo".to_string();
+        } else if lower_mime.starts_with("video/") || lower_name.ends_with(".mp4") {
+            m.kind = "video".to_string();
+        } else if lower_mime.starts_with("audio/") || lower_name.ends_with(".ogg") || lower_name.ends_with(".mp3") {
+            m.kind = "audio".to_string();
+        }
+    }
+
+    (caption, m)
+}
+
+fn decode_sticker_struct(bytes: &[u8], animated: bool) -> DecodedMedia {
+    let mut m = DecodedMedia {
+        kind: "sticker".to_string(),
+        file_name: if animated { "sticker.tgs".to_string() } else { "sticker.webp".to_string() },
+        mime_type: if animated { "application/x-tgsticker".to_string() } else { "image/webp".to_string() },
+        ..Default::default()
+    };
+    let mut r = ProtoReader::new(bytes);
+    while let Ok(Some((f, v))) = r.next_field() {
+        match (f, v) {
+            (2, ProtoField::Bytes(b)) => {
+                // BytesValue { 1: bytes }
+                let mut br = ProtoReader::new(b);
+                if let Ok(Some((1, ProtoField::Bytes(raw)))) = br.next_field() {
+                    if !raw.is_empty() && !animated {
+                        m.thumb_data_url =
+                            Some(format!("data:image/webp;base64,{}", B64.encode(raw)));
+                    }
+                }
+            }
+            (3, ProtoField::Bytes(img)) | (4, ProtoField::Bytes(img)) => {
+                let (id, hash, sv, w, h, sz) = decode_image_location(img);
+                if id != 0 && m.file_id == 0 {
+                    m.file_id = id;
+                    m.access_hash = hash;
+                    m.storage_version = sv;
+                    m.width = Some(w);
+                    m.height = Some(h);
+                    m.file_size = sz;
+                }
+            }
+            _ => {}
+        }
+    }
+    m
+}
+
+fn decode_message_content(msg_bytes: &[u8]) -> (String, Option<DecodedMedia>) {
     let mut r = ProtoReader::new(msg_bytes);
     while let Ok(Some((f, v))) = r.next_field() {
         match (f, v) {
-            (15, ProtoField::Bytes(tm)) => {
+            (15, ProtoField::Bytes(tm)) | (30, ProtoField::Bytes(tm)) => {
                 let mut tr = ProtoReader::new(tm);
                 while let Ok(Some((tf, tv))) = tr.next_field() {
                     if tf == 1 {
                         if let ProtoField::Bytes(b) = tv {
-                            return String::from_utf8_lossy(b).to_string();
+                            return (String::from_utf8_lossy(b).to_string(), None);
                         }
                     }
                 }
             }
-            (30, ProtoField::Bytes(ltm)) => {
-                let mut tr = ProtoReader::new(ltm);
-                while let Ok(Some((tf, tv))) = tr.next_field() {
-                    if tf == 1 {
-                        if let ProtoField::Bytes(b) = tv {
-                            return String::from_utf8_lossy(b).to_string();
-                        }
+            (4, ProtoField::Bytes(mb)) => {
+                let (caption, media) = decode_media_struct(mb);
+                let fallback = if caption.is_empty() {
+                    match media.kind.as_str() {
+                        "photo" => String::new(),
+                        "video" => String::new(),
+                        "voice" => String::new(),
+                        "audio" => String::new(),
+                        _ => media.file_name.clone(),
                     }
+                } else {
+                    caption
+                };
+                return (fallback, Some(media));
+            }
+            (12, ProtoField::Bytes(sb)) => {
+                let m = decode_sticker_struct(sb, false);
+                return (String::new(), Some(m));
+            }
+            (24, ProtoField::Bytes(sb)) => {
+                let m = decode_sticker_struct(sb, true);
+                return ("[استیکر متحرک]".to_string(), Some(m));
+            }
+            (27, ProtoField::Bytes(pb)) => {
+                let mut pr = ProtoReader::new(pb);
+                if let Ok(Some((1, ProtoField::Bytes(inner)))) = pr.next_field() {
+                    return decode_message_content(inner);
                 }
             }
-            (4, ProtoField::Bytes(_)) => return "[فایل / رسانه]".to_string(),
-            (12, ProtoField::Bytes(_)) | (24, ProtoField::Bytes(_)) => return "[استیکر]".to_string(),
-            (11, ProtoField::Bytes(_)) => return "[پیام سیستمی]".to_string(),
+            (11, ProtoField::Bytes(_)) => return ("[رویداد گفتگو]".to_string(), None),
+            (3, ProtoField::Bytes(_)) => return ("[پیام حذف‌شده]".to_string(), None),
             _ => {}
         }
     }
-    "[پیام]".to_string()
+    ("[پیام]".to_string(), None)
 }
 
 fn decode_user(bytes: &[u8]) -> DecodedEntity {
@@ -605,7 +988,23 @@ pub fn decode_load_dialogs_response(bytes: &[u8]) -> DecodedDialogsResponse {
                         }
                         (2, ProtoField::Varint(u)) => d.unread_count = u as i32,
                         (6, ProtoField::Varint(dt)) => d.date = dt as i64,
-                        (7, ProtoField::Bytes(mb)) => d.last_text = decode_message_text(mb),
+                        (7, ProtoField::Bytes(mb)) => {
+                            let (txt, media) = decode_message_content(mb);
+                            d.last_text = if !txt.is_empty() {
+                                txt
+                            } else if let Some(m) = media {
+                                match m.kind.as_str() {
+                                    "photo" => "📷 تصویر".to_string(),
+                                    "video" => "🎬 ویدیو".to_string(),
+                                    "voice" => "🎤 پیام صوتی".to_string(),
+                                    "audio" => "🎵 فایل صوتی".to_string(),
+                                    "sticker" => "🎨 استیکر".to_string(),
+                                    _ => format!("📎 {}", m.file_name),
+                                }
+                            } else {
+                                "پیام".to_string()
+                            };
+                        }
                         _ => {}
                     }
                 }
@@ -661,7 +1060,44 @@ pub fn decode_load_history_response(bytes: &[u8]) -> (Vec<DecodedHistoryMsg>, Ve
                         (1, ProtoField::Varint(u)) => hm.sender_uid = u as i32,
                         (2, ProtoField::Varint(rid)) => hm.rid = rid as i64,
                         (3, ProtoField::Varint(dt)) => hm.date = dt as i64,
-                        (4, ProtoField::Bytes(mb)) => hm.text = decode_message_text(mb),
+                        (4, ProtoField::Bytes(mb)) => {
+                            let (txt, media) = decode_message_content(mb);
+                            hm.text = txt;
+                            hm.media = media;
+                        }
+                        (6, ProtoField::Bytes(rb)) => {
+                            let mut rr = ProtoReader::new(rb);
+                            let mut code = String::new();
+                            let mut count = 0u32;
+                            while let Ok(Some((rf, rv))) = rr.next_field() {
+                                match (rf, rv) {
+                                    (1, ProtoField::Varint(_)) => count += 1,
+                                    (2, ProtoField::Bytes(b)) => code = String::from_utf8_lossy(b).to_string(),
+                                    (3, ProtoField::Bytes(cb)) => {
+                                        if let Some(c) = decode_int64_value(cb) {
+                                            count = c.max(0) as u32;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !code.is_empty() && count > 0 {
+                                hm.reactions.push(DecodedReaction { code, count });
+                            }
+                        }
+                        (8, ProtoField::Bytes(qb)) => {
+                            let mut qr = ProtoReader::new(qb);
+                            while let Ok(Some((qf, qv))) = qr.next_field() {
+                                if qf == 5 {
+                                    if let ProtoField::Bytes(qmb) = qv {
+                                        let (qt, _) = decode_message_content(qmb);
+                                        if !qt.is_empty() {
+                                            hm.reply_to = Some(qt.chars().take(72).collect());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -712,8 +1148,39 @@ mod tests {
         let mut frame = ProtoWriter::new();
         frame.write_bytes(1, &inner.into_bytes());
 
-        let (seq, resp) = decode_ws_server_frame(&frame.into_bytes()).unwrap();
-        assert_eq!(seq, 7);
-        assert_eq!(resp, req);
+        match decode_ws_frame(&frame.into_bytes()).unwrap() {
+            WsFrameKind::RpcReply { seq, payload } => {
+                assert_eq!(seq, 7);
+                assert_eq!(payload, req);
+            }
+            _ => panic!("expected RpcReply"),
+        }
+    }
+
+    #[test]
+    fn media_decode_extracts_file_id_and_photo_ext() {
+        let mut ext_photo = ProtoWriter::new();
+        ext_photo.write_int32(1, 1280);
+        ext_photo.write_int32(2, 720);
+        let mut ext = ProtoWriter::new();
+        ext.write_bytes(1, &ext_photo.into_bytes());
+
+        let mut media = ProtoWriter::new();
+        media.write_int64(1, 987654321);
+        media.write_int64(2, 11223344);
+        media.write_int32(3, 204800);
+        media.write_string(4, "photo.jpg");
+        media.write_string(5, "image/jpeg");
+        media.write_bytes(7, &ext.into_bytes());
+
+        let mut msg = ProtoWriter::new();
+        msg.write_bytes(4, &media.into_bytes());
+
+        let (_, decoded) = decode_message_content(&msg.into_bytes());
+        let dm = decoded.expect("media should decode");
+        assert_eq!(dm.file_id, 987654321);
+        assert_eq!(dm.access_hash, 11223344);
+        assert_eq!(dm.kind, "photo");
+        assert_eq!(dm.width, Some(1280));
     }
 }

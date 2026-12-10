@@ -1,6 +1,6 @@
-use crate::bale_client::{AuthStepResponse, BaleEngine, ChatDialog, ChatMessage};
+use crate::bale_client::{AuthStepResponse, BaleEngine, ChatDialog, ChatMessage, MediaPayload};
 use crate::privacy::PrivacySnapshot;
-use crate::storage::{self, StoredSession};
+use crate::storage::{self, AppPreferences, StoredSession};
 use std::sync::Arc;
 use tauri::State;
 
@@ -36,6 +36,14 @@ pub async fn set_privacy_options(
         storage::save_session(&s)?;
     }
     Ok(state.engine.firewall.snapshot())
+}
+
+#[tauri::command]
+pub async fn save_preferences(
+    state: State<'_, AppState>,
+    prefs: AppPreferences,
+) -> Result<StoredSession, String> {
+    state.engine.save_preferences(prefs).await
 }
 
 #[tauri::command]
@@ -123,6 +131,57 @@ pub async fn get_chat_history(
 }
 
 #[tauri::command]
+pub async fn fetch_bale_media(
+    state: State<'_, AppState>,
+    file_id: String,
+    access_hash: String,
+    storage_version: Option<i32>,
+    mime_hint: String,
+) -> Result<MediaPayload, String> {
+    let fid = file_id
+        .parse::<i64>()
+        .map_err(|_| "شناسه فایل نامعتبر است".to_string())?;
+    let hash = access_hash.parse::<i64>().unwrap_or(0);
+    state
+        .engine
+        .fetch_media_payload(fid, hash, storage_version, &mime_hint)
+        .await
+}
+
+#[tauri::command]
+pub async fn save_bale_file(
+    state: State<'_, AppState>,
+    file_id: String,
+    access_hash: String,
+    storage_version: Option<i32>,
+    file_name: String,
+) -> Result<String, String> {
+    let fid = file_id
+        .parse::<i64>()
+        .map_err(|_| "شناسه فایل نامعتبر است".to_string())?;
+    let hash = access_hash.parse::<i64>().unwrap_or(0);
+    state
+        .engine
+        .save_media_to_downloads(fid, hash, storage_version, &file_name)
+        .await
+}
+
+#[tauri::command]
+pub async fn send_bale_file(
+    state: State<'_, AppState>,
+    chat_id: String,
+    file_name: String,
+    mime_type: String,
+    base64_data: String,
+    caption: String,
+) -> Result<ChatMessage, String> {
+    state
+        .engine
+        .upload_and_send_file(&chat_id, &file_name, &mime_type, &base64_data, &caption)
+        .await
+}
+
+#[tauri::command]
 pub async fn send_chat_message(
     state: State<'_, AppState>,
     chat_id: String,
@@ -180,6 +239,7 @@ pub async fn wipe_local_data(state: State<'_, AppState>) -> Result<(), String> {
         ghost_mode: true,
         strip_fingerprints: true,
         theme: s.theme.clone(),
+        prefs: s.prefs.clone(),
         ..Default::default()
     };
     state.engine.dialogs.lock().await.clear();

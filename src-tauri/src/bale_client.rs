@@ -1,24 +1,49 @@
 use crate::bale_proto::{
-    decode_auth_response, decode_load_dialogs_response, decode_load_history_response,
-    decode_start_phone_auth, decode_ws_server_frame, encode_load_dialogs, encode_load_groups,
-    encode_load_history, encode_load_users, encode_reaction, encode_send_text_message,
-    encode_start_phone_auth, encode_validate_code, encode_validate_password,
-    encode_ws_rpc_envelope, frame_grpc_web, unframe_grpc_web, ProtoField, ProtoReader,
-    BALE_CLIENT_HELLO, BALE_SERVER_HELLO,
+    decode_auth_response, decode_get_nasim_file_url, decode_get_upload_url,
+    decode_load_dialogs_response, decode_load_history_response, decode_start_phone_auth,
+    decode_ws_frame, encode_get_nasim_file_url, encode_get_upload_url, encode_load_dialogs,
+    encode_load_groups, encode_load_history, encode_load_users, encode_reaction,
+    encode_send_document_message, encode_send_text_message, encode_start_phone_auth,
+    encode_validate_code, encode_validate_password, encode_ws_rpc_envelope, frame_grpc_web,
+    unframe_grpc_web, ProtoField, ProtoReader, WsFrameKind, BALE_CLIENT_HELLO, BALE_SERVER_HELLO,
 };
 use crate::privacy::PrivacyFirewall;
-use crate::storage::StoredSession;
+use crate::storage::{self, AppPreferences, StoredSession};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, Mutex};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMessage};
 
 const BALE_GRPC_BASE: &str = "https://next-ws.bale.ai";
 const BALE_WS_URL: &str = "wss://next-ws.bale.ai/ws/";
 const BALE_BOT_API_BASE: &str = "https://tapi.bale.ai";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaAttachment {
+    pub kind: String, // "photo" | "video" | "voice" | "audio" | "gif" | "sticker" | "document"
+    pub file_id: String,
+    pub access_hash: String,
+    pub storage_version: Option<i32>,
+    pub file_size: i32,
+    pub file_name: String,
+    pub mime_type: String,
+    pub thumb_data_url: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub duration_secs: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaPayload {
+    pub data_url: String,
+    pub mime_type: String,
+    pub byte_len: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -32,6 +57,7 @@ pub struct ChatMessage {
     pub reactions: Vec<ReactionItem>,
     pub is_voice: bool,
     pub voice_duration: Option<String>,
+    pub media: Option<MediaAttachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,13 +108,14 @@ pub struct BaleEngine {
     pub peer_names: Mutex<HashMap<(i32, i32), String>>,
     pub peer_hashes: Mutex<HashMap<(i32, i32), i64>>,
     ws_conn: Mutex<Option<Arc<WsConnection>>>,
+    app_handle: Mutex<Option<AppHandle>>,
     pub bot_offset: Mutex<i64>,
 }
 
 impl BaleEngine {
     pub fn new(firewall: Arc<PrivacyFirewall>, session: StoredSession) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
+            .timeout(std::time::Duration::from_secs(30))
             .user_agent("BalePrivacyDesktop/0.1")
             .build()
             .expect("Failed building HTTP client");
@@ -104,8 +131,13 @@ impl BaleEngine {
             peer_names: Mutex::new(HashMap::new()),
             peer_hashes: Mutex::new(HashMap::new()),
             ws_conn: Mutex::new(None),
+            app_handle: Mutex::new(None),
             bot_offset: Mutex::new(0),
         }
+    }
+
+    pub async fn set_app_handle(&self, handle: AppHandle) {
+        *self.app_handle.lock().await = Some(handle);
     }
 
     async fn grpc_web_unary(&self, service: &str, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -174,7 +206,9 @@ impl BaleEngine {
 
         let jwt = {
             let s = self.session.lock().await;
-            s.jwt_token.clone().ok_or_else(|| "توکن نشست کاربری موجود نیست".to_string())?
+            s.jwt_token
+                .clone()
+                .ok_or_else(|| "توکن نشست کاربری موجود نیست".to_string())?
         };
 
         let url = self.firewall.check_url(BALE_WS_URL)?;
@@ -208,7 +242,7 @@ impl BaleEngine {
 
         if let Some(Ok(WsMessage::Binary(ack))) = read.next().await {
             if ack.as_ref() != BALE_SERVER_HELLO {
-                // Keep socket open even if server hello varies
+                // Keep socket open even if server hello differs
             }
         }
 
@@ -216,6 +250,7 @@ impl BaleEngine {
         let pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_reader = pending.clone();
+        let handle_opt = self.app_handle.lock().await.clone();
 
         tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
@@ -228,13 +263,24 @@ impl BaleEngine {
         tokio::spawn(async move {
             while let Some(msg) = read.next().await {
                 if let Ok(WsMessage::Binary(bytes)) = msg {
-                    if let Some((seq, resp)) = decode_ws_server_frame(&bytes) {
-                        let mut map = pending_reader.lock().await;
-                        if let Some(waiter) = map.remove(&seq) {
-                            let _ = waiter.send(resp);
+                    match decode_ws_frame(&bytes) {
+                        Some(WsFrameKind::RpcReply { seq, payload }) => {
+                            let mut map = pending_reader.lock().await;
+                            if let Some(waiter) = map.remove(&seq) {
+                                let _ = waiter.send(payload);
+                            }
                         }
+                        Some(WsFrameKind::ServerPush { .. }) => {
+                            if let Some(ref app) = handle_opt {
+                                let _ = app.emit("bale:ws-push", true);
+                            }
+                        }
+                        None => {}
                     }
                 }
+            }
+            if let Some(ref app) = handle_opt {
+                let _ = app.emit("bale:ws-disconnected", true);
             }
         });
 
@@ -257,7 +303,7 @@ impl BaleEngine {
         conn.tx
             .send(frame)
             .map_err(|_| "کانال WebSocket بسته شد".to_string())?;
-        tokio::time::timeout(std::time::Duration::from_secs(12), rx)
+        tokio::time::timeout(std::time::Duration::from_secs(15), rx)
             .await
             .map_err(|_| format!("پاسخ {method} از بله با تاخیر مواجه شد"))?
             .map_err(|_| "پاسخ از بله دریافت نشد".to_string())
@@ -365,7 +411,7 @@ impl BaleEngine {
             s.user_id = Some(user_id);
             s.display_name = Some(name.clone());
             s.jwt_token = if jwt.is_empty() { None } else { Some(jwt) };
-            crate::storage::save_session(&s)?;
+            storage::save_session(&s)?;
         }
 
         let _ = self.load_user_dialogs().await;
@@ -382,7 +428,7 @@ impl BaleEngine {
 
     pub async fn load_user_dialogs(&self) -> Result<Vec<ChatDialog>, String> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let req = encode_load_dialogs(now_ms, 50);
+        let req = encode_load_dialogs(now_ms, 60);
         let resp = self
             .ws_call("bale.messaging.v2.Messaging", "LoadDialogs", req)
             .await?;
@@ -491,6 +537,10 @@ impl BaleEngine {
         let hashes = self.peer_hashes.lock().await;
         let group_types: HashMap<i32, i32> = decoded.groups.iter().map(|g| (g.id, g.group_type)).collect();
         let bot_flags: HashMap<i32, bool> = decoded.users.iter().map(|u| (u.id, u.is_bot)).collect();
+        let existing_msgs: HashMap<String, Vec<ChatMessage>> = {
+            let prev = self.dialogs.lock().await;
+            prev.iter().map(|d| (d.id.clone(), d.messages.clone())).collect()
+        };
 
         let dialogs: Vec<ChatDialog> = decoded
             .dialogs
@@ -518,12 +568,15 @@ impl BaleEngine {
                 }
                 .to_string();
 
+                let id = format!("{}:{}:{}", d.peer_type, d.peer_id, hash);
+                let cached_msgs = existing_msgs.get(&id).cloned().unwrap_or_default();
+
                 ChatDialog {
-                    id: format!("{}:{}:{}", d.peer_type, d.peer_id, hash),
+                    id,
                     title: title.clone(),
                     category,
                     avatar_initials: title.chars().take(2).collect(),
-                    avatar_color: if d.peer_type == 1 { "#00B894" } else { "#0984E3" }.to_string(),
+                    avatar_color: pick_avatar_color(d.peer_id),
                     last_message: if d.last_text.is_empty() {
                         "پیام".to_string()
                     } else {
@@ -535,7 +588,7 @@ impl BaleEngine {
                     verified: false,
                     online: false,
                     subtitle: "متصل از طریق WebSocket امن بله".to_string(),
-                    messages: vec![],
+                    messages: cached_msgs,
                 }
             })
             .collect();
@@ -556,7 +609,7 @@ impl BaleEngine {
         }
 
         let (peer_type, peer_id, access_hash) = parse_peer_id(chat_id)?;
-        let req = encode_load_history(peer_type, peer_id, access_hash, 40);
+        let req = encode_load_history(peer_type, peer_id, access_hash, 50);
         let resp = self
             .ws_call("bale.messaging.v2.Messaging", "LoadHistory", req)
             .await?;
@@ -587,6 +640,37 @@ impl BaleEngine {
                         .cloned()
                         .unwrap_or_else(|| format!("کاربر {}", h.sender_uid))
                 };
+
+                let (is_voice, voice_duration, media) = match h.media {
+                    Some(m) => {
+                        let is_v = m.kind == "voice";
+                        let dur = m.duration_secs.map(|s| format!("{}:{:02}", s / 60, s % 60));
+                        let att = MediaAttachment {
+                            kind: m.kind,
+                            file_id: m.file_id.to_string(),
+                            access_hash: m.access_hash.to_string(),
+                            storage_version: m.storage_version,
+                            file_size: m.file_size,
+                            file_name: if m.file_name.is_empty() {
+                                "file".to_string()
+                            } else {
+                                m.file_name
+                            },
+                            mime_type: if m.mime_type.is_empty() {
+                                "application/octet-stream".to_string()
+                            } else {
+                                m.mime_type
+                            },
+                            thumb_data_url: m.thumb_data_url,
+                            width: m.width,
+                            height: m.height,
+                            duration_secs: m.duration_secs,
+                        };
+                        (is_v, dur, Some(att))
+                    }
+                    None => (false, None, None),
+                };
+
                 ChatMessage {
                     id: h.rid.to_string(),
                     sender,
@@ -594,10 +678,19 @@ impl BaleEngine {
                     time: format_bale_time(h.date),
                     outgoing,
                     status: "read".to_string(),
-                    reply_to: None,
-                    reactions: vec![],
-                    is_voice: false,
-                    voice_duration: None,
+                    reply_to: h.reply_to,
+                    reactions: h
+                        .reactions
+                        .into_iter()
+                        .map(|r| ReactionItem {
+                            emoji: r.code,
+                            count: r.count,
+                            me: false,
+                        })
+                        .collect(),
+                    is_voice,
+                    voice_duration,
+                    media,
                 }
             })
             .collect();
@@ -607,6 +700,243 @@ impl BaleEngine {
             chat.messages = messages.clone();
         }
         Ok(messages)
+    }
+
+    async fn download_bale_file_bytes(
+        &self,
+        file_id: i64,
+        access_hash: i64,
+        storage_version: Option<i32>,
+    ) -> Result<(Vec<u8>, String), String> {
+        let cache_dir = storage::media_cache_dir()?;
+        let cache_path = cache_dir.join(format!("{file_id}_{access_hash}.bin"));
+        if cache_path.exists() {
+            if let Ok(bytes) = std::fs::read(&cache_path) {
+                if !bytes.is_empty() {
+                    let mime = detect_mime(&bytes);
+                    return Ok((bytes, mime));
+                }
+            }
+        }
+
+        let req = encode_get_nasim_file_url(file_id, access_hash, storage_version);
+        let resp = self
+            .ws_call("ai.bale.server.Files", "GetNasimFileUrl", req)
+            .await?;
+        let furl = decode_get_nasim_file_url(&resp);
+
+        let target_url = if !furl.url.is_empty() {
+            furl.url.clone()
+        } else if !furl.unsigned_url.is_empty() {
+            furl.unsigned_url.clone()
+        } else {
+            return Err("نشانی دانلود فایل از سرور بله دریافت نشد".to_string());
+        };
+
+        let checked = self.firewall.check_url(&target_url)?;
+        let mut req_builder = self
+            .http
+            .get(checked)
+            .header("Origin", "https://web.bale.ai")
+            .header("Referer", "https://web.bale.ai/");
+
+        if furl.url.is_empty() {
+            for (k, v) in &furl.headers {
+                req_builder = req_builder.header(k.as_str(), v.as_str());
+            }
+        }
+
+        let res = req_builder
+            .send()
+            .await
+            .map_err(|e| format!("خطا در دانلود فایل از سرور بله: {e}"))?;
+
+        if !res.status().is_success() {
+            return Err(format!("خطای CDN بله: HTTP {}", res.status()));
+        }
+
+        let content_type = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+
+        let bytes = res
+            .bytes()
+            .await
+            .map_err(|e| format!("خطا در دریافت بایت‌های فایل: {e}"))?
+            .to_vec();
+
+        let _ = std::fs::write(&cache_path, &bytes);
+        let mime = if !content_type.is_empty() && content_type != "application/octet-stream" {
+            content_type
+        } else {
+            detect_mime(&bytes)
+        };
+        Ok((bytes, mime))
+    }
+
+    pub async fn fetch_media_payload(
+        &self,
+        file_id: i64,
+        access_hash: i64,
+        storage_version: Option<i32>,
+        mime_hint: &str,
+    ) -> Result<MediaPayload, String> {
+        let (bytes, detected_mime) = self
+            .download_bale_file_bytes(file_id, access_hash, storage_version)
+            .await?;
+
+        let final_mime = if !mime_hint.is_empty() && mime_hint != "application/octet-stream" {
+            mime_hint.to_string()
+        } else {
+            detected_mime
+        };
+
+        let data_url = format!("data:{final_mime};base64,{}", B64.encode(&bytes));
+        Ok(MediaPayload {
+            data_url,
+            mime_type: final_mime,
+            byte_len: bytes.len(),
+        })
+    }
+
+    pub async fn save_media_to_downloads(
+        &self,
+        file_id: i64,
+        access_hash: i64,
+        storage_version: Option<i32>,
+        file_name: &str,
+    ) -> Result<String, String> {
+        let (bytes, _) = self
+            .download_bale_file_bytes(file_id, access_hash, storage_version)
+            .await?;
+        let dl_dir = dirs::download_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Downloads"));
+        std::fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
+        let safe_name: String = file_name
+            .chars()
+            .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
+            .collect();
+        let target_name = if safe_name.is_empty() {
+            format!("bale_{file_id}.bin")
+        } else {
+            safe_name
+        };
+        let path = dl_dir.join(target_name);
+        std::fs::write(&path, &bytes).map_err(|e| format!("خطا در ذخیره فایل: {e}"))?;
+        Ok(path.to_string_lossy().to_string())
+    }
+
+    pub async fn upload_and_send_file(
+        &self,
+        chat_id: &str,
+        file_name: &str,
+        mime_type: &str,
+        base64_data: &str,
+        caption: &str,
+    ) -> Result<ChatMessage, String> {
+        let bytes = B64
+            .decode(base64_data.trim())
+            .map_err(|e| format!("داده فایل نامعتبر است: {e}"))?;
+        let mode = self.session.lock().await.mode.clone();
+        let rid: i64 = (rand::random::<u64>() & 0x7fff_ffff_ffff_ffff) as i64;
+        let my_uid = self.session.lock().await.user_id.unwrap_or(0);
+
+        let mut uploaded_file_id = rid;
+        if mode == "user" {
+            let (pt, pid, hash) = parse_peer_id(chat_id)?;
+            let crc = simple_crc32(&bytes) as i64;
+            let req = encode_get_upload_url(
+                bytes.len() as i32,
+                crc,
+                my_uid,
+                file_name,
+                mime_type,
+                pt,
+                pid,
+                hash,
+            );
+            let resp = self
+                .ws_call("ai.bale.server.Files", "GetNasimFileUploadUrl", req)
+                .await?;
+            let up = decode_get_upload_url(&resp);
+            uploaded_file_id = up.file_id;
+            if !up.duplicate && !up.url.is_empty() {
+                let checked = self.firewall.check_url(&up.url)?;
+                let put_res = self
+                    .http
+                    .put(checked)
+                    .header("Content-Type", mime_type)
+                    .header("Origin", "https://web.bale.ai")
+                    .body(bytes.clone())
+                    .send()
+                    .await
+                    .map_err(|e| format!("خطا در آپلود فایل: {e}"))?;
+                if !put_res.status().is_success() {
+                    return Err(format!("آپلود ناموفق: HTTP {}", put_res.status()));
+                }
+            }
+
+            let send_req = encode_send_document_message(
+                pt,
+                pid,
+                hash,
+                rid,
+                uploaded_file_id,
+                bytes.len() as i32,
+                file_name,
+                mime_type,
+                caption,
+            );
+            self.ws_call("bale.messaging.v2.Messaging", "SendMessage", send_req)
+                .await?;
+        }
+
+        let is_img = mime_type.starts_with("image/");
+        let thumb = if is_img {
+            Some(format!("data:{mime_type};base64,{base64_data}"))
+        } else {
+            None
+        };
+
+        let msg = ChatMessage {
+            id: rid.to_string(),
+            sender: "شما".to_string(),
+            text: caption.to_string(),
+            time: chrono::Local::now().format("%H:%M").to_string(),
+            outgoing: true,
+            status: "delivered".to_string(),
+            reply_to: None,
+            reactions: vec![],
+            is_voice: false,
+            voice_duration: None,
+            media: Some(MediaAttachment {
+                kind: if is_img { "photo".to_string() } else { "document".to_string() },
+                file_id: uploaded_file_id.to_string(),
+                access_hash: "0".to_string(),
+                storage_version: None,
+                file_size: bytes.len() as i32,
+                file_name: file_name.to_string(),
+                mime_type: mime_type.to_string(),
+                thumb_data_url: thumb,
+                width: None,
+                height: None,
+                duration_secs: None,
+            }),
+        };
+
+        let mut dialogs = self.dialogs.lock().await;
+        if let Some(chat) = dialogs.iter_mut().find(|d| d.id == chat_id) {
+            chat.messages.push(msg.clone());
+            chat.last_message = if caption.is_empty() {
+                format!("📎 {file_name}")
+            } else {
+                caption.to_string()
+            };
+            chat.last_time = msg.time.clone();
+        }
+        Ok(msg)
     }
 
     pub async fn connect_bot(&self, token: &str) -> Result<AuthStepResponse, String> {
@@ -648,7 +978,7 @@ impl BaleEngine {
             s.bot_token = Some(clean.to_string());
             s.user_id = Some(bot_id);
             s.display_name = Some(bot_name.clone());
-            crate::storage::save_session(&s)?;
+            storage::save_session(&s)?;
         }
 
         self.sync_bot_updates().await?;
@@ -722,6 +1052,7 @@ impl BaleEngine {
                         reactions: vec![],
                         is_voice: false,
                         voice_duration: None,
+                        media: None,
                     };
 
                     if let Some(existing) = dialogs.iter_mut().find(|d| d.id == chat_id) {
@@ -738,7 +1069,7 @@ impl BaleEngine {
                                 title: title.clone(),
                                 category: "private".to_string(),
                                 avatar_initials: title.chars().take(2).collect(),
-                                avatar_color: "#00B894".to_string(),
+                                avatar_color: "#00A884".to_string(),
                                 last_message: text,
                                 last_time: chrono::Local::now().format("%H:%M").to_string(),
                                 unread: 1,
@@ -763,7 +1094,7 @@ impl BaleEngine {
             let mut s = self.session.lock().await;
             s.mode = "preview".to_string();
             s.display_name = Some("پیش‌نمایش امن بله".to_string());
-            crate::storage::save_session(&s)?;
+            storage::save_session(&s)?;
         }
         let sample = build_bale_preview_dialogs();
         let mut d = self.dialogs.lock().await;
@@ -823,6 +1154,7 @@ impl BaleEngine {
             reactions: vec![],
             is_voice: false,
             voice_duration: None,
+            media: None,
         };
 
         let mut dialogs = self.dialogs.lock().await;
@@ -846,6 +1178,53 @@ impl BaleEngine {
             }
         }
     }
+
+    pub async fn save_preferences(&self, prefs: AppPreferences) -> Result<StoredSession, String> {
+        let mut s = self.session.lock().await;
+        s.prefs = prefs;
+        storage::save_session(&s)?;
+        Ok(s.clone())
+    }
+}
+
+fn pick_avatar_color(id: i32) -> String {
+    const COLORS: &[&str] = &[
+        "#00A884", "#0284C7", "#7C3AED", "#DB2777", "#D97706", "#059669", "#4F46E5",
+    ];
+    COLORS[(id.unsigned_abs() as usize) % COLORS.len()].to_string()
+}
+
+fn detect_mime(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg".to_string()
+    } else if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47]) {
+        "image/png".to_string()
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp".to_string()
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif".to_string()
+    } else if bytes.starts_with(b"OggS") {
+        "audio/ogg".to_string()
+    } else if bytes.starts_with(b"ID3") || bytes.starts_with(&[0xff, 0xfb]) {
+        "audio/mpeg".to_string()
+    } else if bytes.get(4..8) == Some(b"ftyp") {
+        "video/mp4".to_string()
+    } else if bytes.starts_with(b"%PDF") {
+        "application/pdf".to_string()
+    } else {
+        "application/octet-stream".to_string()
+    }
+}
+
+fn simple_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
 }
 
 fn parse_peer_id(chat_id: &str) -> Result<(i32, i32, i64), String> {
@@ -893,32 +1272,60 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
             category: "private".to_string(),
             avatar_initials: "ذ".to_string(),
             avatar_color: "#00A884".to_string(),
-            last_message: "یادداشت امن و رمزنگاری‌شده شخصی".to_string(),
+            last_message: "یادداشت امن و فایل‌های شخصی".to_string(),
             last_time: "۱۴:۲۰".to_string(),
             unread: 0,
             pinned: true,
             verified: true,
             online: true,
             subtitle: "فضای ابری شخصی".to_string(),
-            messages: vec![ChatMessage {
-                id: "s1".to_string(),
-                sender: "شما".to_string(),
-                text: "چک‌لیست نسخه جدید دسکتاپ بله: اتصال مستقیم WebSocket، انیمیشن نرم و مسدودسازی کامل تله‌متری.".to_string(),
-                time: "۱۴:۱۸".to_string(),
-                outgoing: true,
-                status: "read".to_string(),
-                reply_to: None,
-                reactions: vec![ReactionItem { emoji: "💚".to_string(), count: 1, me: true }],
-                is_voice: false,
-                voice_duration: None,
-            }],
+            messages: vec![
+                ChatMessage {
+                    id: "s1".to_string(),
+                    sender: "شما".to_string(),
+                    text: "چک‌لیست نسخه جدید دسکتاپ بله: بارگذاری مستقیم فایل‌ها و تصاویر از سرور بله، بخش تنظیمات کامل و بدون هیچ‌گونه تله‌متری.".to_string(),
+                    time: "۱۴:۱۸".to_string(),
+                    outgoing: true,
+                    status: "read".to_string(),
+                    reply_to: None,
+                    reactions: vec![ReactionItem { emoji: "💚".to_string(), count: 1, me: true }],
+                    is_voice: false,
+                    voice_duration: None,
+                    media: None,
+                },
+                ChatMessage {
+                    id: "s2".to_string(),
+                    sender: "شما".to_string(),
+                    text: "گزارش معماری حریم خصوصی کلاینت".to_string(),
+                    time: "۱۴:۲۰".to_string(),
+                    outgoing: true,
+                    status: "read".to_string(),
+                    reply_to: None,
+                    reactions: vec![],
+                    is_voice: false,
+                    voice_duration: None,
+                    media: Some(MediaAttachment {
+                        kind: "document".to_string(),
+                        file_id: "0".to_string(),
+                        access_hash: "0".to_string(),
+                        storage_version: None,
+                        file_size: 428_500,
+                        file_name: "bale-privacy-audit.pdf".to_string(),
+                        mime_type: "application/pdf".to_string(),
+                        thumb_data_url: None,
+                        width: None,
+                        height: None,
+                        duration_secs: None,
+                    }),
+                },
+            ],
         },
         ChatDialog {
             id: "ch-bale".to_string(),
             title: "کانال رسمی بله".to_string(),
             category: "channel".to_string(),
             avatar_initials: "ب".to_string(),
-            avatar_color: "#00B894".to_string(),
+            avatar_color: "#0284C7".to_string(),
             last_message: "به‌روزرسانی خدمات بانکی و کارت به کارت سریع".to_string(),
             last_time: "۱۳:۴۵".to_string(),
             unread: 3,
@@ -929,7 +1336,7 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
             messages: vec![ChatMessage {
                 id: "c1".to_string(),
                 sender: "کانال رسمی بله".to_string(),
-                text: "در این نسخه رابط کاربری با انیمیشن‌های روان و حفاظت از حریم خصوصی بازطراحی شده است. هیچ داده‌ای به سرویس‌های ردیابی ارسال نمی‌شود.".to_string(),
+                text: "از منوی ⚙️ تنظیمات می‌توانید رنگ اصلی برنامه، پس‌زمینه گفتگو، اندازه فونت و بارگذاری خودکار رسانه‌ها را شخصی‌سازی کنید.".to_string(),
                 time: "۱۳:۴۵".to_string(),
                 outgoing: false,
                 status: "read".to_string(),
@@ -940,6 +1347,7 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
                 ],
                 is_voice: false,
                 voice_duration: None,
+                media: None,
             }],
         },
         ChatDialog {
@@ -947,7 +1355,7 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
             title: "توسعه‌دهندگان راست ایران".to_string(),
             category: "group".to_string(),
             avatar_initials: "ر".to_string(),
-            avatar_color: "#0984E3".to_string(),
+            avatar_color: "#7C3AED".to_string(),
             last_message: "آرش: باینری جدید با WebSocket روی لینوکس عالی اجرا شد!".to_string(),
             last_time: "۱۲:۱۰".to_string(),
             unread: 7,
@@ -967,11 +1375,12 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
                     reactions: vec![ReactionItem { emoji: "🛡️".to_string(), count: 9, me: false }],
                     is_voice: false,
                     voice_duration: None,
+                    media: None,
                 },
                 ChatMessage {
                     id: "g2".to_string(),
                     sender: "آرش".to_string(),
-                    text: "بله! باینری جدید با WebSocket و Protobuf روی لینوکس عالی اجرا شد و مصرف رم خیلی پایینه.".to_string(),
+                    text: "بله! تصاویر، استیکرها و فایل‌ها مستقیم از GetNasimFileUrl کش و لود میشن.".to_string(),
                     time: "۱۲:۱۰".to_string(),
                     outgoing: false,
                     status: "read".to_string(),
@@ -979,6 +1388,7 @@ fn build_bale_preview_dialogs() -> Vec<ChatDialog> {
                     reactions: vec![],
                     is_voice: true,
                     voice_duration: Some("0:24".to_string()),
+                    media: None,
                 },
             ],
         },

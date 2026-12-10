@@ -1,0 +1,289 @@
+import { useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { Bell, LogOut, Palette, ShieldCheck, Sliders, User, X } from 'lucide-react';
+import type { AppPreferences, PrivacySnapshot, StoredSession } from '../types';
+
+interface Props {
+  session: StoredSession;
+  privacy: PrivacySnapshot;
+  theme: 'light' | 'dark';
+  onClose: () => void;
+  onToggleTheme: () => void;
+  onUpdateSession: (s: StoredSession) => void;
+  onUpdatePrivacy: (p: PrivacySnapshot) => void;
+  onOpenPrivacyDrawer: () => void;
+  onLogout: () => void;
+}
+
+const ACCENTS = [
+  { name: 'بله زمردی', value: '#00a884' },
+  { name: 'آبی اقیانوسی', value: '#0284c7' },
+  { name: 'بنفش عمیق', value: '#7c3aed' },
+  { name: 'یاقوتی', value: '#e11d48' },
+  { name: 'کهربایی', value: '#d97706' },
+];
+
+const WALLPAPERS = [
+  { id: 'clean', label: 'ساده و خلوت' },
+  { id: 'lines', label: 'خطوط مورب نرم' },
+  { id: 'grid', label: 'شبکه هندسی' },
+  { id: 'mint', label: 'نعنایی روشن' },
+];
+
+export function SettingsModal({
+  session,
+  privacy,
+  theme,
+  onClose,
+  onToggleTheme,
+  onUpdateSession,
+  onUpdatePrivacy,
+  onOpenPrivacyDrawer,
+  onLogout,
+}: Props) {
+  const [tab, setTab] = useState<'account' | 'appearance' | 'privacy' | 'behavior'>('appearance');
+  const [prefs, setPrefs] = useState<AppPreferences>(session.prefs);
+
+  const commitPrefs = async (next: AppPreferences) => {
+    setPrefs(next);
+    const updated = await invoke<StoredSession>('save_preferences', { prefs: next });
+    onUpdateSession(updated);
+  };
+
+  const toggleGhost = async () => {
+    const next = await invoke<PrivacySnapshot>('set_privacy_options', {
+      ghostMode: !privacy.ghost_mode,
+      stripFingerprints: privacy.strip_fingerprints,
+    });
+    onUpdatePrivacy(next);
+  };
+
+  const toggleFingerprints = async () => {
+    const next = await invoke<PrivacySnapshot>('set_privacy_options', {
+      ghostMode: privacy.ghost_mode,
+      stripFingerprints: !privacy.strip_fingerprints,
+    });
+    onUpdatePrivacy(next);
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="settings-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="settings-nav">
+          <div style={{ fontWeight: 800, fontSize: '1.05rem', marginBottom: 14 }}>تنظیمات بله</div>
+          <button className={`settings-nav-btn ${tab === 'appearance' ? 'active' : ''}`} onClick={() => setTab('appearance')}>
+            <Palette size={16} />
+            <span>ظاهر و شخصی‌سازی</span>
+          </button>
+          <button className={`settings-nav-btn ${tab === 'privacy' ? 'active' : ''}`} onClick={() => setTab('privacy')}>
+            <ShieldCheck size={16} />
+            <span>حریم خصوصی و فایل‌ها</span>
+          </button>
+          <button className={`settings-nav-btn ${tab === 'behavior' ? 'active' : ''}`} onClick={() => setTab('behavior')}>
+            <Bell size={16} />
+            <span>رفتار و اعلان‌ها</span>
+          </button>
+          <button className={`settings-nav-btn ${tab === 'account' ? 'active' : ''}`} onClick={() => setTab('account')}>
+            <User size={16} />
+            <span>حساب کاربری</span>
+          </button>
+          <div style={{ marginTop: 'auto', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+            نسخه ۰.۱.۰ • Rust Native
+          </div>
+        </div>
+
+        <div className="settings-body">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18 }}>
+            <div style={{ fontWeight: 800, fontSize: '1rem', display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Sliders size={17} color="var(--bale-primary)" />
+              <span>
+                {tab === 'appearance' && 'ظاهر و شخصی‌سازی'}
+                {tab === 'privacy' && 'حریم خصوصی و بارگذاری رسانه'}
+                {tab === 'behavior' && 'رفتار گفتگو و صدا'}
+                {tab === 'account' && 'حساب کاربری و نشست'}
+              </span>
+            </div>
+            <button className="icon-btn" onClick={onClose}>
+              <X size={18} />
+            </button>
+          </div>
+
+          {tab === 'appearance' && (
+            <div className="settings-section">
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>پوسته تاریک (Dark Mode)</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>کاهش خستگی چشم در محیط کم‌نور</div>
+                </div>
+                <input type="checkbox" checked={theme === 'dark'} onChange={onToggleTheme} className="bale-check" />
+              </div>
+
+              <div className="setting-block">
+                <div className="setting-title">رنگ اصلی برنامه</div>
+                <div className="swatch-row">
+                  {ACCENTS.map((a) => (
+                    <button
+                      key={a.value}
+                      className={`swatch-btn ${prefs.accent_color === a.value ? 'active' : ''}`}
+                      style={{ background: a.value }}
+                      onClick={() => void commitPrefs({ ...prefs, accent_color: a.value })}
+                      title={a.name}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <div className="setting-block">
+                <div className="setting-title">طرح پس‌زمینه گفتگو</div>
+                <div className="chip-grid">
+                  {WALLPAPERS.map((w) => (
+                    <button
+                      key={w.id}
+                      className={`choice-chip ${prefs.wallpaper === w.id ? 'active' : ''}`}
+                      onClick={() => void commitPrefs({ ...prefs, wallpaper: w.id })}
+                    >
+                      {w.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="setting-block">
+                <div className="setting-title">اندازه متن پیام‌ها ({prefs.font_size}px)</div>
+                <input
+                  type="range"
+                  min={12}
+                  max={18}
+                  value={prefs.font_size}
+                  onChange={(e) => void commitPrefs({ ...prefs, font_size: Number(e.target.value) })}
+                  style={{ width: '100%', accentColor: 'var(--bale-primary)' }}
+                />
+              </div>
+
+              <div className="setting-block">
+                <div className="setting-title">گردی گوشه حباب پیام‌ها ({prefs.bubble_radius}px)</div>
+                <input
+                  type="range"
+                  min={8}
+                  max={22}
+                  value={prefs.bubble_radius}
+                  onChange={(e) => void commitPrefs({ ...prefs, bubble_radius: Number(e.target.value) })}
+                  style={{ width: '100%', accentColor: 'var(--bale-primary)' }}
+                />
+              </div>
+
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>نمای فشرده لیست گفتگوها</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>نمایش گفت‌وگوهای بیشتر در ارتفاع صفحه</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.compact_mode}
+                  onChange={() => void commitPrefs({ ...prefs, compact_mode: !prefs.compact_mode })}
+                  className="bale-check"
+                />
+              </div>
+            </div>
+          )}
+
+          {tab === 'privacy' && (
+            <div className="settings-section">
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>حالت روح (Ghost Mode)</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>عدم ارسال تیک خواندن و وضعیت تایپ</div>
+                </div>
+                <input type="checkbox" checked={privacy.ghost_mode} onChange={toggleGhost} className="bale-check" />
+              </div>
+
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>ناشناس‌سازی شناسه دستگاه</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>ارسال هش تصادفی به‌جای اطلاعات سخت‌افزاری</div>
+                </div>
+                <input type="checkbox" checked={privacy.strip_fingerprints} onChange={toggleFingerprints} className="bale-check" />
+              </div>
+
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>بارگذاری خودکار تصاویر و استیکرها</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>دریافت خودکار تصاویر از CDN بله از طریق فایروال Rust</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.auto_load_media}
+                  onChange={() => void commitPrefs({ ...prefs, auto_load_media: !prefs.auto_load_media })}
+                  className="bale-check"
+                />
+              </div>
+
+              <button
+                className="btn-ghost"
+                onClick={() => {
+                  onClose();
+                  onOpenPrivacyDrawer();
+                }}
+              >
+                باز کردن گزارش کامل سپر حریم خصوصی ({privacy.blocked_count} مسدودشده)
+              </button>
+            </div>
+          )}
+
+          {tab === 'behavior' && (
+            <div className="settings-section">
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>ارسال با کلید Enter</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>برای خط جدید از Shift + Enter استفاده کنید</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.send_on_enter}
+                  onChange={() => void commitPrefs({ ...prefs, send_on_enter: !prefs.send_on_enter })}
+                  className="bale-check"
+                />
+              </div>
+
+              <div className="toggle-row">
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>صدای نرم ارسال و دریافت پیام</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>پخش افکت صوتی ملایم هنگام ارسال پیام</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.sound_enabled}
+                  onChange={() => void commitPrefs({ ...prefs, sound_enabled: !prefs.sound_enabled })}
+                  className="bale-check"
+                />
+              </div>
+            </div>
+          )}
+
+          {tab === 'account' && (
+            <div className="settings-section">
+              <div className="setting-block">
+                <div style={{ fontWeight: 800, fontSize: '0.98rem' }}>{session.display_name || 'کاربر بله'}</div>
+                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 4 }}>
+                  شماره: {session.phone || 'ثبت‌نشده'} • حالت: {session.mode}
+                </div>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: 4, direction: 'ltr', textAlign: 'right' }}>
+                  User ID: {session.user_id ?? '—'}
+                </div>
+              </div>
+
+              <button
+                className="btn-ghost"
+                style={{ color: '#d63031', borderColor: 'rgba(214,48,49,0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
+                onClick={onLogout}
+              >
+                <LogOut size={15} />
+                خروج از حساب و پاک‌سازی نشست محلی
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
