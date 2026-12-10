@@ -40,6 +40,7 @@ import {
 import { BaleCallOverlay } from './components/BaleCallOverlay';
 import { BaleCallsModal } from './components/BaleCallsModal';
 import { BookmarksDrawer } from './components/BookmarksDrawer';
+import { EmptyStageArt } from './components/BrandArt';
 import { ChatInfoPanel } from './components/ChatInfoPanel';
 import { CommandPalette, type PaletteAction } from './components/CommandPalette';
 import { ContextMenu, type ContextMenuState } from './components/ContextMenu';
@@ -80,6 +81,7 @@ import {
   type QuickSnippet,
   type ScheduledMessage,
 } from './utils/clientFeatures';
+import { applyRuntimeWindowIcon } from './utils/themeSkins';
 import type { CallSessionPayload, ChatDialog, ChatMessage, PrivacySnapshot, StoredSession } from './types';
 
 const APP_STORAGE_KEY = 'bale';
@@ -250,6 +252,15 @@ export function App() {
   const msgSwipeRef = useRef<{ x: number; y: number; msg: ChatMessage } | null>(null);
 
   const isMobileLayout = isNativeMobile || isNarrowViewport || mobilePreview;
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-brand', APP_STORAGE_KEY);
+    document.documentElement.setAttribute('data-skin', power.themeSkin || 'atelier');
+  }, [power.themeSkin]);
+
+  useEffect(() => {
+    void applyRuntimeWindowIcon(APP_STORAGE_KEY, power.appIcon || 'jewel');
+  }, [power.appIcon]);
 
   useEffect(() => {
     void invoke<string>('get_platform_info')
@@ -1322,6 +1333,8 @@ export function App() {
       <div className={`app-frame ${animClass}`}>
         <TitleBar
           title="بله دسکتاپ — Bale Client"
+          brand="bale"
+          appIcon={power.appIcon || 'jewel'}
           blockedCount={privacy?.blocked_count}
           showStatus={prefs?.show_titlebar_status ?? true}
           privacyBlur={Boolean(prefs?.privacy_blur)}
@@ -1372,6 +1385,8 @@ export function App() {
     <div className={`app-frame ${animClass} ${hoverClass} ${blurClass} ${streamerClass} ${spoilerClass} ${mobileClass} ${nativeMobileClass} ${mobilePreviewClass}`}>
       <TitleBar
         title="بله دسکتاپ — Bale Client"
+        brand="bale"
+        appIcon={power.appIcon || 'jewel'}
         blockedCount={privacy?.blocked_count}
         showStatus={session.prefs.show_titlebar_status ?? true}
         privacyBlur={Boolean(session.prefs.privacy_blur)}
@@ -2306,7 +2321,14 @@ export function App() {
           </>
         ) : (
           <div className="tg-empty-stage">
-            <div className="tg-empty-pill">یک گفتگو را برای شروع انتخاب کنید</div>
+            <EmptyStageArt
+              brand="bale"
+              iconId={power.appIcon || 'jewel'}
+              blockedCount={privacy?.blocked_count ?? 0}
+              onOpenCommandPalette={() => setCmdOpen(true)}
+              onOpenSettings={() => setShowSettings(true)}
+              onOpenPrivacy={() => setShowPrivacy(true)}
+            />
           </div>
         )}
       </main>
@@ -2426,6 +2448,7 @@ export function App() {
 
       {showSettings && privacy && (
         <SettingsModal
+          brand="bale"
           session={session}
           privacy={privacy}
           power={power}
