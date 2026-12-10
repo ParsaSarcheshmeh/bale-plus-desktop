@@ -1,7 +1,7 @@
 {
-  "name": "Bale Client — Privacy Messenger",
-  "short_name": "Bale Privacy",
-  "description": "Zero-telemetry native desktop & mobile client for Bale with Living UI, EXIF stripper, and Anti-Delete Vault.",
+  "name": "Bale Plus — Privacy Messenger",
+  "short_name": "Bale Plus",
+  "description": "Unofficial privacy-first desktop & mobile client for Bale messenger with Living UI, zero-telemetry Rust core, EXIF stripper, and Anti-Delete Vault.",
   "start_url": "/",
   "display": "standalone",
   "orientation": "portrait",

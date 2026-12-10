@@ -1,7 +1,7 @@
 [package]
 name = "bale_client"
-version = "0.1.0"
-description = "Unofficial privacy-first desktop client for Bale messenger"
+version = "1.0.0"
+description = "Unofficial privacy-first desktop & mobile client for Bale messenger with Living UI, zero-telemetry Rust core, EXIF stripper, and Anti-Delete Vault."
 authors = ["Bale Client Contributors"]
 edition = "2021"
 

@@ -1,7 +1,7 @@
 {
-  "name": "bale-client",
+  "name": "bale-plus",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -22,5 +22,7 @@
     "@vitejs/plugin-react": "^5.0.0",
     "typescript": "^5.8.0",
     "vite": "^6.3.0"
-  }
+  },
+  "description": "Unofficial privacy-first desktop & mobile client for Bale messenger with Living UI, zero-telemetry Rust core, EXIF stripper, and Anti-Delete Vault.",
+  "license": "MIT"
 }
