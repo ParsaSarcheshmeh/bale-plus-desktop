@@ -258,6 +258,23 @@ pub async fn edit_chat_message(
     Ok(dialogs.clone())
 }
 
+fn message_preview(m: &ChatMessage) -> String {
+    let trimmed = m.text.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if m.is_voice {
+        return "🎤 پیام صوتی".to_string();
+    }
+    if let Some(med) = &m.media {
+        if !med.file_name.trim().is_empty() {
+            return format!("[{}]", med.file_name);
+        }
+        return "[رسانه]".to_string();
+    }
+    String::new()
+}
+
 #[tauri::command]
 pub async fn delete_chat_message(
     state: State<'_, AppState>,
@@ -270,7 +287,7 @@ pub async fn delete_chat_message(
         chat.last_message = chat
             .messages
             .last()
-            .map(|m| m.text.clone())
+            .map(message_preview)
             .unwrap_or_default();
     }
     Ok(dialogs.clone())
@@ -302,8 +319,14 @@ pub async fn forward_chat_message(
             .find(|d| d.id == source_chat_id)
             .and_then(|c| c.messages.iter().find(|m| m.id == message_id));
         match src {
-            Some(m) if !m.text.is_empty() => format!("↪ هدایت‌شده از {}:\n{}", m.sender, m.text),
-            Some(m) => format!("↪ پیام رسانه‌ای هدایت‌شده از {}", m.sender),
+            Some(m) => {
+                let preview = message_preview(m);
+                if preview.is_empty() {
+                    format!("↪ پیام رسانه‌ای هدایت‌شده از {}", m.sender)
+                } else {
+                    format!("↪ هدایت‌شده از {}:\n{}", m.sender, preview)
+                }
+            }
             None => return Err("پیام مبدأ یافت نشد".into()),
         }
     };

@@ -567,8 +567,12 @@ export function App() {
     const next = theme === 'light' ? 'dark' : 'light';
     setTheme(next);
     document.documentElement.setAttribute('data-theme', next);
-    await invoke('save_theme_pref', { theme: next });
-    if (session) setSession({ ...session, theme: next });
+    try {
+      await invoke('save_theme_pref', { theme: next });
+      if (session) setSession({ ...session, theme: next });
+    } catch (err) {
+      showToast(String(err));
+    }
   };
 
   const handleAuthenticated = async (displayName: string, mode: string, preloaded?: ChatDialog[]) => {
@@ -766,28 +770,40 @@ export function App() {
 
   const handleReaction = async (messageId: string, emoji: string) => {
     if (!activeChat) return;
-    const next = await invoke<ChatDialog[]>('toggle_reaction', {
-      chatId: activeChat.id,
-      messageId,
-      emoji,
-    });
-    setDialogs(next);
+    try {
+      const next = await invoke<ChatDialog[]>('toggle_reaction', {
+        chatId: activeChat.id,
+        messageId,
+        emoji,
+      });
+      setDialogs(next);
+    } catch (err) {
+      showToast(String(err));
+    }
   };
 
   const handleDeleteMessage = async (msg: ChatMessage) => {
     if (!activeChat) return;
-    const next = await invoke<ChatDialog[]>('delete_chat_message', {
-      chatId: activeChat.id,
-      messageId: msg.id,
-    });
-    setDialogs(next);
-    showToast('پیام حذف شد');
+    try {
+      const next = await invoke<ChatDialog[]>('delete_chat_message', {
+        chatId: activeChat.id,
+        messageId: msg.id,
+      });
+      setDialogs(next);
+      showToast('پیام حذف شد');
+    } catch (err) {
+      showToast(String(err));
+    }
   };
 
   const handleToggleChatPin = async (dialog: ChatDialog) => {
-    const next = await invoke<ChatDialog[]>('toggle_chat_pin', { chatId: dialog.id });
-    setDialogs(next);
-    showToast(dialog.pinned ? 'سنجاق گفتگو برداشته شد' : 'گفتگو در بالا سنجاق شد');
+    try {
+      const next = await invoke<ChatDialog[]>('toggle_chat_pin', { chatId: dialog.id });
+      setDialogs(next);
+      showToast(dialog.pinned ? 'سنجاق گفتگو برداشته شد' : 'گفتگو در بالا سنجاق شد');
+    } catch (err) {
+      showToast(String(err));
+    }
   };
 
   const handleForwardTarget = async (targetChatId: string) => {
@@ -823,21 +839,29 @@ export function App() {
   };
 
   const handleLogout = async () => {
-    await invoke('wipe_local_data');
-    setSession(await invoke<StoredSession>('get_session_info'));
-    setDialogs([]);
-    setLocked(false);
-    setShowPrivacy(false);
-    setShowSettings(false);
-    setShowNavDrawer(false);
+    try {
+      await invoke('wipe_local_data');
+      setSession(await invoke<StoredSession>('get_session_info'));
+      setDialogs([]);
+      setLocked(false);
+      setShowPrivacy(false);
+      setShowSettings(false);
+      setShowNavDrawer(false);
+    } catch (err) {
+      showToast(String(err));
+    }
   };
 
   const togglePrivacyBlur = async () => {
     if (!session) return;
-    const nextPrefs = { ...session.prefs, privacy_blur: !session.prefs.privacy_blur };
-    const updated = await invoke<StoredSession>('save_preferences', { prefs: nextPrefs });
-    setSession(updated);
-    applyPrefsToRoot(updated);
+    try {
+      const nextPrefs = { ...session.prefs, privacy_blur: !session.prefs.privacy_blur };
+      const updated = await invoke<StoredSession>('save_preferences', { prefs: nextPrefs });
+      setSession(updated);
+      applyPrefsToRoot(updated);
+    } catch (err) {
+      showToast(String(err));
+    }
   };
 
   const handleQuickLock = () => {
