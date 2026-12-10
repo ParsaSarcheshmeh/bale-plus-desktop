@@ -178,6 +178,7 @@ export function App() {
   const forceBottomUntilRef = useRef<number>(Date.now() + 1800);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const chatSearchInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeIdRef = useRef<string>('');
 
@@ -317,13 +318,17 @@ export function App() {
     return () => clearInterval(timer);
   }, [isRecording]);
 
-  // Global keyboard shortcuts (Escape, Ctrl+F)
+  // Global keyboard shortcuts (Escape, Ctrl+F, Ctrl+K, Alt+Arrows)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (contextMenu) return setContextMenu(null);
         if (lightbox) return setLightbox(null);
+        if (contextMenu) return setContextMenu(null);
+        if (pendingUrl) return setPendingUrl(null);
         if (forwardMsg) return setForwardMsg(null);
+        if (showSettings) return setShowSettings(false);
+        if (showPrivacy) return setShowPrivacy(false);
+        if (showInfoPanel) return setShowInfoPanel(false);
         if (showNavDrawer) return setShowNavDrawer(false);
         if (showEmojis) return setShowEmojis(false);
         if (chatSearchOpen) {
@@ -343,11 +348,37 @@ export function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && activeIdRef.current) {
         e.preventDefault();
         setChatSearchOpen(true);
+        setTimeout(() => chatSearchInputRef.current?.focus(), 20);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        const list = sortedFilteredDialogsRef.current;
+        if (list.length > 0) {
+          e.preventDefault();
+          const curIdx = list.findIndex((d) => d.id === activeIdRef.current);
+          const step = e.key === 'ArrowDown' ? 1 : -1;
+          const nextIdx = curIdx < 0 ? 0 : (curIdx + step + list.length) % list.length;
+          void selectChatRef.current(list[nextIdx].id);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [contextMenu, lightbox, forwardMsg, showNavDrawer, showEmojis, chatSearchOpen, editingMsg, replyToMsg]);
+  }, [
+    lightbox,
+    contextMenu,
+    pendingUrl,
+    forwardMsg,
+    showSettings,
+    showPrivacy,
+    showInfoPanel,
+    showNavDrawer,
+    showEmojis,
+    chatSearchOpen,
+    editingMsg,
+    replyToMsg,
+  ]);
 
   const unreadByFolder = useMemo(() => {
     const map: Record<string, number> = { all: 0, private: 0, group: 0, channel: 0, bot: 0 };
@@ -376,6 +407,9 @@ export function App() {
     () => dialogs.find((d) => d.id === activeId) ?? sortedFilteredDialogs[0] ?? null,
     [dialogs, activeId, sortedFilteredDialogs]
   );
+  const sortedFilteredDialogsRef = useRef<ChatDialog[]>([]);
+  sortedFilteredDialogsRef.current = sortedFilteredDialogs;
+  const selectChatRef = useRef<(id: string) => Promise<void> | void>(() => {});
 
   const draft = activeChat ? drafts[activeChat.id] ?? '' : '';
 
@@ -482,6 +516,7 @@ export function App() {
     }
     setTimeout(() => composerRef.current?.focus(), 60);
   };
+  selectChatRef.current = selectChat;
 
   const openSavedMessages = () => {
     const saved = dialogs.find((d) => d.id === 'saved' || d.title.includes('ذخیره'));
@@ -1048,6 +1083,7 @@ export function App() {
               <div className="tg-inchat-search">
                 <Search size={15} color="var(--text-muted)" />
                 <input
+                  ref={chatSearchInputRef}
                   placeholder="جستجو در پیام‌های این گفتگو..."
                   value={chatSearchQuery}
                   onChange={(e) => setChatSearchQuery(e.target.value)}
@@ -1421,6 +1457,13 @@ export function App() {
                       placeholder="پیام..."
                       value={draft}
                       onChange={(e) => setCurrentDraft(e.target.value)}
+                      onPaste={(e) => {
+                        const file = e.clipboardData?.files?.[0];
+                        if (file) {
+                          e.preventDefault();
+                          uploadLocalFile(file);
+                        }
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' && session.prefs.send_on_enter && !e.shiftKey) {
                           e.preventDefault();

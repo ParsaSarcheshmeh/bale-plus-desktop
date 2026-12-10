@@ -120,7 +120,7 @@ pub struct BaleEngine {
     pub dialogs: Mutex<Vec<ChatDialog>>,
     pub peer_names: Mutex<HashMap<(i32, i32), String>>,
     pub peer_hashes: Mutex<HashMap<(i32, i32), i64>>,
-    ws_conn: Mutex<Option<Arc<WsConnection>>>,
+    ws_conn: Arc<Mutex<Option<Arc<WsConnection>>>>,
     app_handle: Mutex<Option<AppHandle>>,
     pub bot_offset: Mutex<i64>,
 }
@@ -143,7 +143,7 @@ impl BaleEngine {
             dialogs: Mutex::new(Vec::new()),
             peer_names: Mutex::new(HashMap::new()),
             peer_hashes: Mutex::new(HashMap::new()),
-            ws_conn: Mutex::new(None),
+            ws_conn: Arc::new(Mutex::new(None)),
             app_handle: Mutex::new(None),
             bot_offset: Mutex::new(0),
         }
@@ -262,7 +262,14 @@ impl BaleEngine {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let pending_reader = pending.clone();
+        let conn = Arc::new(WsConnection {
+            tx,
+            pending: pending.clone(),
+            seq: AtomicU32::new(1),
+        });
+        let conn_weak = Arc::downgrade(&conn);
+        let ws_slot = self.ws_conn.clone();
+        let pending_reader = pending;
         let handle_opt = self.app_handle.lock().await.clone();
 
         tokio::spawn(async move {
@@ -292,34 +299,60 @@ impl BaleEngine {
                     }
                 }
             }
+            // Immediately invalidate stale connection and fail any inflight waiters.
+            {
+                let mut slot = ws_slot.lock().await;
+                if let (Some(cur), Some(this_conn)) = (slot.as_ref(), conn_weak.upgrade()) {
+                    if Arc::ptr_eq(cur, &this_conn) {
+                        *slot = None;
+                    }
+                } else {
+                    *slot = None;
+                }
+            }
+            pending_reader.lock().await.clear();
             if let Some(ref app) = handle_opt {
                 let _ = app.emit("bale:ws-disconnected", true);
             }
         });
 
-        let conn = Arc::new(WsConnection {
-            tx,
-            pending,
-            seq: AtomicU32::new(1),
-        });
         *self.ws_conn.lock().await = Some(conn.clone());
         Ok(conn)
     }
 
-    async fn ws_call(&self, service: &str, method: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
-        self.firewall.check_rpc(&format!("{service}/{method}"))?;
+    async fn ws_call_once(&self, service: &str, method: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
         let conn = self.ensure_ws().await?;
         let seq = conn.seq.fetch_add(1, Ordering::Relaxed);
         let frame = encode_ws_rpc_envelope(service, method, &request, seq);
         let (tx, rx) = oneshot::channel();
         conn.pending.lock().await.insert(seq, tx);
-        conn.tx
-            .send(frame)
-            .map_err(|_| "کانال WebSocket بسته شد".to_string())?;
-        tokio::time::timeout(std::time::Duration::from_secs(15), rx)
-            .await
-            .map_err(|_| format!("پاسخ {method} از بله با تاخیر مواجه شد"))?
-            .map_err(|_| "پاسخ از بله دریافت نشد".to_string())
+        if conn.tx.send(frame).is_err() {
+            conn.pending.lock().await.remove(&seq);
+            *self.ws_conn.lock().await = None;
+            return Err("کانال WebSocket بسته شد".to_string());
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(_)) => {
+                *self.ws_conn.lock().await = None;
+                Err("اتصال WebSocket بله قطع شد".to_string())
+            }
+            Err(_) => {
+                conn.pending.lock().await.remove(&seq);
+                Err(format!("پاسخ {method} از بله با تاخیر مواجه شد"))
+            }
+        }
+    }
+
+    async fn ws_call(&self, service: &str, method: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
+        self.firewall.check_rpc(&format!("{service}/{method}"))?;
+        match self.ws_call_once(service, method, request.clone()).await {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => {
+                *self.ws_conn.lock().await = None;
+                self.ws_call_once(service, method, request).await
+            }
+        }
     }
 
     pub async fn start_phone_auth(&self, phone_raw: &str) -> Result<AuthStepResponse, String> {
