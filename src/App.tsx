@@ -969,6 +969,15 @@ export function App() {
             )}
           </div>
 
+          <button
+            className="icon-btn"
+            onClick={() => setShowCallsModal(true)}
+            title="تماس‌ها و ملاقات بله (Bale Meet)"
+            aria-label="تماس‌ها و ملاقات بله"
+          >
+            <Video size={18} />
+          </button>
+
           <button className="shield-chip" onClick={() => setShowPrivacy(true)} title="سپر حریم خصوصی">
             <ShieldCheck size={14} />
             <span>{privacy?.blocked_count ?? 0}</span>

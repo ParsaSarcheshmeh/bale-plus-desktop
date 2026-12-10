@@ -435,8 +435,8 @@ export function BaleCallOverlay({ callSession, onEnded, onToast }: Props) {
           <div className="call-error-banner">
             <div>{errorMsg}</div>
             <button
-              className="btn-primary-pill"
-              style={{ marginTop: 8, padding: '6px 12px', fontSize: '0.78rem' }}
+              className="call-mini-btn primary"
+              style={{ marginTop: 8 }}
               onClick={() =>
                 void invoke('open_bale_meet_window', {
                   meetUrl: meetLink || callSession.link || 'https://meet.bale.ai',

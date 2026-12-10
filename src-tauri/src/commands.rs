@@ -465,10 +465,18 @@ pub async fn get_bale_call_logs(
     state.engine.get_call_logs().await
 }
 
+const WEBRTC_SAFARI_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15";
+
 /// Configure Linux WebKitGTK settings so LiveKit / WebRTC (`RTCPeerConnection`,
 /// `navigator.mediaDevices`, Unified Plan, and custom `tauri://` secure context) work cleanly.
-pub fn configure_webview_webrtc(win: &tauri::WebviewWindow) {
-    let _ = win.with_webview(|webview| {
+/// When `navigate_url` is `Some`, loads the URL only AFTER WebKit settings and permission hooks apply.
+pub fn configure_webview_webrtc_and_navigate(win: &tauri::WebviewWindow, navigate_url: Option<String>) {
+    #[cfg(not(target_os = "linux"))]
+    let fallback_nav = navigate_url
+        .as_deref()
+        .and_then(|raw| raw.parse::<tauri::Url>().ok());
+    let win_clone = win.clone();
+    let _ = win.with_webview(move |webview| {
         #[cfg(target_os = "linux")]
         {
             use webkit2gtk::{
@@ -482,9 +490,7 @@ pub fn configure_webview_webrtc(win: &tauri::WebviewWindow) {
                 settings.set_enable_mediasource(true);
                 settings.set_media_playback_requires_user_gesture(false);
                 // LiveKit's detectBrowser checks Version/<ver> Safari/<build> on WebKit engines.
-                settings.set_user_agent(Some(
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
-                ));
+                settings.set_user_agent(Some(WEBRTC_SAFARI_UA));
             }
             if let Some(ctx) = wv.context() {
                 if let Some(sec) = ctx.security_manager() {
@@ -499,12 +505,23 @@ pub fn configure_webview_webrtc(win: &tauri::WebviewWindow) {
                 }
                 false
             });
+            if let Some(url) = navigate_url {
+                wv.load_uri(&url);
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = webview;
+            if let Some(url) = fallback_nav {
+                let _ = win_clone.navigate(url);
+            }
         }
+        let _ = win_clone;
     });
+}
+
+pub fn configure_webview_webrtc(win: &tauri::WebviewWindow) {
+    configure_webview_webrtc_and_navigate(win, None);
 }
 
 #[tauri::command]
@@ -524,13 +541,23 @@ pub async fn open_bale_meet_window(
     if let Some(existing) = app.get_webview_window("bale-meet") {
         let _ = existing.destroy();
     }
-    let win = tauri::WebviewWindowBuilder::new(&app, "bale-meet", tauri::WebviewUrl::External(checked))
-        .title("ملاقات بله — Bale Meet")
-        .inner_size(1060.0, 720.0)
-        .center()
+    let blank: tauri::Url = "about:blank".parse().map_err(|e| format!("{e}"))?;
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        &app,
+        "bale-meet",
+        tauri::WebviewUrl::External(blank),
+    )
+    .title("ملاقات بله — Bale Meet")
+    .inner_size(1060.0, 720.0)
+    .center();
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.user_agent(WEBRTC_SAFARI_UA);
+    }
+    let win = builder
         .build()
         .map_err(|e| format!("خطا در باز کردن پنجره meet.bale.ai: {e}"))?;
-    configure_webview_webrtc(&win);
+    configure_webview_webrtc_and_navigate(&win, Some(checked.to_string()));
     Ok(())
 }
 
