@@ -235,21 +235,27 @@ export function App() {
       applyPrefsToRoot(s);
       if (s.has_pin) setLocked(true);
       if (s.mode) {
-        const list = await invoke<ChatDialog[]>('get_dialogs');
-        setDialogs(list);
-        if (list.length > 0) {
-          setActiveId(list[0].id);
-          isAtBottomRef.current = true;
-          forceBottomUntilRef.current = Date.now() + 2000;
-          if (s.mode === 'user') {
-            setLoadingChat(true);
-            try {
-              const msgs = await invoke<ChatMessage[]>('get_chat_history', { chatId: list[0].id });
-              setDialogs((prev) => prev.map((x) => (x.id === list[0].id ? { ...x, messages: msgs } : x)));
-            } finally {
-              setLoadingChat(false);
+        try {
+          const list = await invoke<ChatDialog[]>('get_dialogs');
+          setDialogs(list);
+          if (list.length > 0) {
+            setActiveId(list[0].id);
+            isAtBottomRef.current = true;
+            forceBottomUntilRef.current = Date.now() + 2000;
+            if (s.mode === 'user') {
+              setLoadingChat(true);
+              try {
+                const msgs = await invoke<ChatMessage[]>('get_chat_history', { chatId: list[0].id });
+                setDialogs((prev) => prev.map((x) => (x.id === list[0].id ? { ...x, messages: msgs } : x)));
+              } catch (e) {
+                showToast(String(e));
+              } finally {
+                setLoadingChat(false);
+              }
             }
           }
+        } catch (e) {
+          showToast(String(e));
         }
       }
     })();
@@ -447,7 +453,7 @@ export function App() {
     return () => ro.disconnect();
   }, [activeChat?.id, snapToBottom]);
 
-  const selectChat = async (id: string) => {
+  const selectChat = async (id: string, modeOverride?: string) => {
     setActiveId(id);
     setChatSearchOpen(false);
     setChatSearchQuery('');
@@ -457,7 +463,8 @@ export function App() {
     setIsRecording(false);
     lockBottomWindow(2000);
     setDialogs((prev) => prev.map((x) => (x.id === id ? { ...x, unread: 0 } : x)));
-    if (session?.mode === 'user') {
+    const effectiveMode = modeOverride ?? session?.mode;
+    if (effectiveMode === 'user') {
       setLoadingChat(true);
       try {
         const msgs = await invoke<ChatMessage[]>('get_chat_history', { chatId: id });
@@ -503,10 +510,14 @@ export function App() {
     setSession(nextS);
     setPrivacy(p);
     applyPrefsToRoot(nextS);
-    const list = preloaded ?? (await invoke<ChatDialog[]>('get_dialogs'));
-    setDialogs(list);
-    if (list.length > 0) {
-      await selectChat(list[0].id);
+    try {
+      const list = preloaded ?? (await invoke<ChatDialog[]>('get_dialogs'));
+      setDialogs(list);
+      if (list.length > 0) {
+        await selectChat(list[0].id, nextS.mode);
+      }
+    } catch (e) {
+      showToast(String(e));
     }
     showToast(`خوش آمدید، ${displayName}`);
   };
@@ -727,14 +738,18 @@ export function App() {
   };
 
   const handleRefresh = async () => {
-    const list = await invoke<ChatDialog[]>('get_dialogs');
-    setDialogs(list);
-    if (activeChat && session?.mode === 'user') {
-      const msgs = await invoke<ChatMessage[]>('get_chat_history', { chatId: activeChat.id });
-      setDialogs((prev) => prev.map((x) => (x.id === activeChat.id ? { ...x, messages: msgs } : x)));
+    try {
+      const list = await invoke<ChatDialog[]>('get_dialogs');
+      setDialogs(list);
+      if (activeChat && session?.mode === 'user') {
+        const msgs = await invoke<ChatMessage[]>('get_chat_history', { chatId: activeChat.id });
+        setDialogs((prev) => prev.map((x) => (x.id === activeChat.id ? { ...x, messages: msgs } : x)));
+      }
+      setPrivacy(await invoke<PrivacySnapshot>('get_privacy_snapshot'));
+      showToast('گفتگوها همگام‌سازی شدند');
+    } catch (e) {
+      showToast(String(e));
     }
-    setPrivacy(await invoke<PrivacySnapshot>('get_privacy_snapshot'));
-    showToast('گفتگوها همگام‌سازی شدند');
   };
 
   const handleLogout = async () => {

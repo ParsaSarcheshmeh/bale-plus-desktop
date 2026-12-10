@@ -5,7 +5,7 @@ import appIcon from '../assets/app-icon.png';
 import type { AuthStepResponse, ChatDialog } from '../types';
 
 interface Props {
-  onAuthenticated: (displayName: string, mode: string, dialogs?: ChatDialog[]) => void;
+  onAuthenticated: (displayName: string, mode: string, dialogs?: ChatDialog[]) => Promise<void> | void;
 }
 
 export function LoginView({ onAuthenticated }: Props) {
@@ -50,7 +50,7 @@ export function LoginView({ onAuthenticated }: Props) {
         setInfo(res.message);
         setStep('password');
       } else {
-        onAuthenticated(res.display_name || 'کاربر بله', 'user');
+        await onAuthenticated(res.display_name || 'کاربر بله', 'user');
       }
     } catch (err) {
       setError(String(err));
@@ -69,7 +69,7 @@ export function LoginView({ onAuthenticated }: Props) {
         password,
         phone,
       });
-      onAuthenticated(res.display_name || 'کاربر بله', 'user');
+      await onAuthenticated(res.display_name || 'کاربر بله', 'user');
     } catch (err) {
       setError(String(err));
     } finally {
@@ -83,7 +83,7 @@ export function LoginView({ onAuthenticated }: Props) {
     setLoading(true);
     try {
       const res = await invoke<AuthStepResponse>('connect_bot_token', { token: botToken });
-      onAuthenticated(res.display_name || 'ربات بله', 'bot');
+      await onAuthenticated(res.display_name || 'ربات بله', 'bot');
     } catch (err) {
       setError(String(err));
     } finally {
@@ -95,7 +95,7 @@ export function LoginView({ onAuthenticated }: Props) {
     setLoading(true);
     try {
       const dialogs = await invoke<ChatDialog[]>('enter_preview_mode');
-      onAuthenticated('پیش‌نمایش امن بله', 'preview', dialogs);
+      await onAuthenticated('پیش‌نمایش امن بله', 'preview', dialogs);
     } finally {
       setLoading(false);
     }
