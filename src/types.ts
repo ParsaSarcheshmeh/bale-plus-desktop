@@ -89,8 +89,12 @@ export interface PrivacySnapshot {
 export interface AppPreferences {
   accent_color: string;
   bubble_theme: 'brand' | 'classic' | 'slate' | 'sepia' | 'forest' | string;
-  wallpaper: 'clean' | 'lines' | 'grid' | 'mint' | 'dots' | 'midnight' | string;
+  wallpaper: string;
   wallpaper_opacity: number;
+  wallpaper_seed: number;
+  wallpaper_scale: number;
+  wallpaper_color: string;
+  wallpaper_bg: string;
   font_family: 'vazirmatn' | 'system' | 'rounded' | 'mono' | string;
   font_size: number;
   bubble_radius: number;

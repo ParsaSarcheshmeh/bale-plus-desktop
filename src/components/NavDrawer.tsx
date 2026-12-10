@@ -46,7 +46,11 @@ export function NavDrawer({
 }: Props) {
   if (!open) return null;
 
-  const initials = (session.display_name || 'بله').trim().slice(0, 2);
+  const words = (session.display_name || 'بله').trim().split(/\s+/).filter(Boolean);
+  const initials =
+    words.length >= 2
+      ? `${words[0][0] ?? ''}${words[1][0] ?? ''}`
+      : (words[0]?.[0] ?? 'ب').toUpperCase();
 
   return (
     <div className="tg-drawer-backdrop" onClick={onClose}>

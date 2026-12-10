@@ -41,6 +41,7 @@ import { PeerAvatar, PeerBadges } from './components/PeerAvatar';
 import { PrivacyDrawer } from './components/PrivacyDrawer';
 import { SettingsModal } from './components/SettingsModal';
 import { TitleBar } from './components/TitleBar';
+import { computeWallpaperStyle } from './utils/proceduralWallpaper';
 import type { ChatDialog, ChatMessage, PrivacySnapshot, StoredSession } from './types';
 
 const FOLDERS = [
@@ -799,7 +800,8 @@ export function App() {
     );
   }
 
-  const wallpaperClass = `wallpaper-${session.prefs.wallpaper || 'clean'}`;
+  const wallpaperClass = `wallpaper-${session.prefs.wallpaper || 'doodles'}`;
+  const wallpaperStyle = computeWallpaperStyle(session.prefs, theme);
   const showInitialSkeleton = loadingChat && messages.length === 0;
 
   return (
@@ -931,6 +933,7 @@ export function App() {
 
       <main
         className={`tg-stage ${wallpaperClass}`}
+        style={wallpaperStyle}
         onDragOver={(e) => {
           if (activeChat && e.dataTransfer.types.includes('Files')) {
             e.preventDefault();
