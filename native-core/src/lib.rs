@@ -769,14 +769,34 @@ impl NativeCore {
     }
 
     pub fn auth_resend_otp(&self) -> CoreSnapshot {
-        let phone = {
-            let g = self.lock_state();
-            g.auth.phone.clone()
+        let (brand, phone, dev_hash) = {
+            let mut g = self.lock_state();
+            g.auth.transaction_hash = None;
+            g.auth.error_message = None;
+            (g.brand, g.auth.phone.clone(), g.device_hash.clone())
         };
         if phone.is_empty() {
             return self.auth_reset_step();
         }
-        self.auth_request_otp(&phone)
+        // On explicit resend, request SMS delivery (sendCodeType = 3 for Bale)
+        let res = auth::request_otp_live_mode(brand, &phone, &dev_hash, true);
+        let mut guard = self.lock_state();
+        match res {
+            Ok((normalized, tx_hash, _)) => {
+                guard.phone = format!("+{normalized}");
+                guard.auth.phone = normalized;
+                guard.auth.transaction_hash = Some(tx_hash);
+                guard.auth.step = "otp".to_string();
+                guard.auth.status_message = "کد تایید جدید (پیامکی) به شماره شما ارسال شد.".to_string();
+                guard.auth.error_message = None;
+                guard.privacy.allowed_count += 1;
+            }
+            Err(err) => {
+                guard.auth.error_message = Some(err);
+            }
+        }
+        self.persist(&guard);
+        guard.clone()
     }
 
     pub fn auth_verify_otp(&self, code: &str) -> CoreSnapshot {

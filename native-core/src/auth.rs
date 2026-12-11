@@ -415,6 +415,15 @@ pub fn request_otp_live(
     phone_raw: &str,
     device_hash_hex: &str,
 ) -> Result<(String, String, String), String> {
+    request_otp_live_mode(brand, phone_raw, device_hash_hex, false)
+}
+
+pub fn request_otp_live_mode(
+    brand: Brand,
+    phone_raw: &str,
+    device_hash_hex: &str,
+    force_sms: bool,
+) -> Result<(String, String, String), String> {
     let normalized = normalize_ir_phone(phone_raw)?;
     match brand {
         Brand::Bale => {
@@ -429,7 +438,7 @@ pub fn request_otp_live(
             w.write_bytes(4, &device_hash);
             w.write_string(5, "Chrome_135.0.0.0, Linux");
             w.write_string(7, "fa");
-            w.write_int32(9, 1); // AUTHSENDCODETYPE_DEFAULT
+            w.write_int32(9, if force_sms { 3 } else { 1 }); // 1 = DEFAULT, 3 = SMS
             w.write_bytes(10, &[0x00, 0x01]); // packed options: [SUPPORT_TELEGRAM_GATEWAY(0), SIX_DIGIT_OTP(1)]
 
             let resp = bale_grpc_unary("bale.auth.v1.Auth", "StartPhoneAuth", w.into_bytes())?;
