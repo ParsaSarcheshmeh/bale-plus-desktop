@@ -1,3 +1,7 @@
+<p align="center">
+  <strong>🇬🇧 English</strong> • <a href="README.fa.md"><strong>🇮🇷 فارسی (Persian)</strong></a>
+</p>
+
 # Bale Plus for Desktop (`v1.0.1`)
 
 Privacy-first **Desktop** client (**Pure Rust `iced` GPU** + **Liquid Craft** desktop shell) powered by a zero-telemetry Rust core (`bale_plus_core`).
