@@ -1,4 +1,6 @@
 pub mod auth;
+pub mod bale_proto;
+pub mod live_sync;
 pub use auth::AuthState;
 
 use chrono::Local;
@@ -543,6 +545,13 @@ impl NativeCore {
         if trimmed.is_empty() {
             return Err("متن پیام خالی است".into());
         }
+        let (is_live_user, auth_clone) = {
+            let g = self.lock_state();
+            (g.signed_in && g.auth.mode == "user" && chat_id != "saved", g.auth.clone())
+        };
+        if is_live_user {
+            live_sync::send_text(&auth_clone, chat_id, trimmed)?;
+        }
         let now = Local::now().format("%H:%M").to_string();
         let msg = Message {
             id: format!("m-{}", Local::now().timestamp_millis()),
@@ -818,22 +827,30 @@ impl NativeCore {
                 user_id,
                 display_name,
                 jwt,
+                private_key_pem,
+                api_url,
             }) => {
-                let mut guard = self.lock_state();
-                guard.signed_in = true;
-                guard.display_name = display_name.clone();
-                guard.phone = format!("+{phone}");
-                guard.auth.authenticated = true;
-                guard.auth.mode = "user".to_string();
-                guard.auth.step = "done".to_string();
-                guard.auth.user_id = Some(user_id);
-                guard.auth.display_name = display_name;
-                guard.auth.jwt_token = if jwt.is_empty() { None } else { Some(jwt) };
-                guard.auth.status_message = "ورود امن با موفقیت انجام شد.".to_string();
-                guard.auth.error_message = None;
-                guard.privacy.allowed_count += 1;
-                self.persist(&guard);
-                guard.clone()
+                {
+                    let mut guard = self.lock_state();
+                    guard.signed_in = true;
+                    guard.display_name = display_name.clone();
+                    guard.phone = format!("+{phone}");
+                    guard.auth.authenticated = true;
+                    guard.auth.mode = "user".to_string();
+                    guard.auth.step = "done".to_string();
+                    guard.auth.user_id = Some(user_id);
+                    guard.auth.display_name = display_name;
+                    guard.auth.jwt_token = if jwt.is_empty() { None } else { Some(jwt) };
+                    guard.auth.private_key_pem = private_key_pem;
+                    guard.auth.api_url = api_url;
+                    guard.auth.status_message = "ورود امن انجام شد؛ در حال دریافت گفتگوهای شما...".to_string();
+                    guard.auth.error_message = None;
+                    guard.privacy.allowed_count += 1;
+                    // Clear demo test dialogs immediately so only real user dialogs are shown!
+                    guard.dialogs.clear();
+                    self.persist(&guard);
+                }
+                self.sync_dialogs()
             }
             Ok(auth::VerifyOutcome::NeedsPassword) => {
                 let mut guard = self.lock_state();
@@ -897,17 +914,27 @@ impl NativeCore {
                 user_id,
                 display_name,
                 jwt,
+                private_key_pem,
+                api_url,
             }) => {
-                guard.signed_in = true;
-                guard.display_name = display_name.clone();
-                guard.auth.authenticated = true;
-                guard.auth.mode = "user".to_string();
-                guard.auth.step = "done".to_string();
-                guard.auth.user_id = Some(user_id);
-                guard.auth.display_name = display_name;
-                guard.auth.jwt_token = if jwt.is_empty() { None } else { Some(jwt) };
-                guard.auth.status_message = "ورود دو مرحله‌ای با موفقیت انجام شد.".to_string();
-                guard.auth.error_message = None;
+                {
+                    let mut guard = self.lock_state();
+                    guard.signed_in = true;
+                    guard.display_name = display_name.clone();
+                    guard.auth.authenticated = true;
+                    guard.auth.mode = "user".to_string();
+                    guard.auth.step = "done".to_string();
+                    guard.auth.user_id = Some(user_id);
+                    guard.auth.display_name = display_name;
+                    guard.auth.jwt_token = if jwt.is_empty() { None } else { Some(jwt) };
+                    guard.auth.private_key_pem = private_key_pem;
+                    guard.auth.api_url = api_url;
+                    guard.auth.status_message = "ورود دو مرحله‌ای انجام شد؛ در حال دریافت گفتگوها...".to_string();
+                    guard.auth.error_message = None;
+                    guard.dialogs.clear();
+                    self.persist(&guard);
+                }
+                return self.sync_dialogs();
             }
             Ok(auth::VerifyOutcome::NeedsPassword) => {
                 guard.auth.error_message = Some("گذرواژه نادرست است.".into());
@@ -949,10 +976,81 @@ impl NativeCore {
         guard.clone()
     }
 
+    pub fn sync_dialogs(&self) -> CoreSnapshot {
+        let (is_user, auth_clone) = {
+            let g = self.lock_state();
+            (g.signed_in && g.auth.mode == "user", g.auth.clone())
+        };
+        if !is_user {
+            return self.snapshot();
+        }
+        match live_sync::sync_dialogs(&auth_clone) {
+            Ok(mut fresh) => {
+                let mut guard = self.lock_state();
+                // Preserve already-loaded messages & saved-messages chat
+                let prev_msgs: std::collections::HashMap<String, Vec<Message>> = guard
+                    .dialogs
+                    .iter()
+                    .map(|d| (d.id.clone(), d.messages.clone()))
+                    .collect();
+                let saved_chat = guard.dialogs.iter().find(|d| d.id == "saved").cloned();
+                for d in &mut fresh {
+                    if let Some(old) = prev_msgs.get(&d.id) {
+                        if !old.is_empty() {
+                            d.messages = old.clone();
+                        }
+                    }
+                }
+                if let Some(sc) = saved_chat {
+                    fresh.insert(0, sc);
+                }
+                guard.dialogs = fresh;
+                guard.auth.error_message = None;
+                guard.auth.status_message = "گفتگوهای زنده همگام‌سازی شدند.".to_string();
+                guard.privacy.allowed_count += 1;
+                self.persist(&guard);
+                guard.clone()
+            }
+            Err(err) => {
+                let mut guard = self.lock_state();
+                guard.auth.error_message = Some(err);
+                guard.clone()
+            }
+        }
+    }
+
+    pub fn load_chat_history(&self, chat_id: &str) -> CoreSnapshot {
+        let (is_user, auth_clone) = {
+            let g = self.lock_state();
+            (g.signed_in && g.auth.mode == "user" && chat_id != "saved", g.auth.clone())
+        };
+        if !is_user {
+            return self.snapshot();
+        }
+        match live_sync::load_history(&auth_clone, chat_id) {
+            Ok(msgs) => {
+                let mut guard = self.lock_state();
+                if let Some(d) = guard.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                    d.messages = msgs;
+                    d.unread = 0;
+                }
+                guard.auth.error_message = None;
+                self.persist(&guard);
+                guard.clone()
+            }
+            Err(err) => {
+                let mut guard = self.lock_state();
+                guard.auth.error_message = Some(err);
+                guard.clone()
+            }
+        }
+    }
+
     pub fn auth_logout(&self) -> CoreSnapshot {
         let mut guard = self.lock_state();
         guard.signed_in = false;
         guard.auth = AuthState::default();
+        guard.dialogs = Self::seed_dialogs(guard.brand);
         guard.active_meet = None;
         self.persist(&guard);
         guard.clone()
@@ -1204,6 +1302,7 @@ mod android_jni {
             "auth_resend" => NativeCore::global().auth_resend_otp(),
             "auth_demo" => NativeCore::global().auth_enter_demo(),
             "auth_logout" => NativeCore::global().auth_logout(),
+            "sync_dialogs" => NativeCore::global().sync_dialogs(),
             _ => NativeCore::global().snapshot(),
         })
     }
@@ -1246,6 +1345,16 @@ mod android_jni {
     ) -> jstring {
         let txt = from_jstring(&mut env, text);
         jni_safe(&env, || NativeCore::global().save_personal_note(&txt))
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_ir_unofficial_baleplus_NativeBridge_nativeLoadHistory(
+        mut env: JNIEnv,
+        _cls: JClass,
+        chat_id: JString,
+    ) -> jstring {
+        let cid = from_jstring(&mut env, chat_id);
+        jni_safe(&env, || NativeCore::global().load_chat_history(&cid))
     }
 }
 
