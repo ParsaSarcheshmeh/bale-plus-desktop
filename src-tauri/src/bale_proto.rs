@@ -339,6 +339,8 @@ pub fn encode_start_phone_auth(phone_number: i64, device_hash: &[u8], device_tit
     w.write_bytes(4, device_hash);
     w.write_string(5, device_title);
     w.write_string(7, "fa");
+    w.write_int32(9, 1); // AUTHSENDCODETYPE_DEFAULT
+    w.write_bytes(10, &[0x00, 0x01]); // packed options: [SUPPORT_TELEGRAM_GATEWAY(0), SIX_DIGIT_OTP(1)]
     w.into_bytes()
 }
 
