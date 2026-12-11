@@ -136,7 +136,7 @@ impl BaleEngine {
     pub fn new(firewall: Arc<PrivacyFirewall>, session: StoredSession) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
-            .user_agent("BalePrivacyDesktop/0.1")
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36")
             .build()
             .expect("Failed building HTTP client");
 
@@ -167,6 +167,7 @@ impl BaleEngine {
         let url_str = format!("{BALE_GRPC_BASE}/{rpc_path}");
         let url = self.firewall.check_url(&url_str)?;
 
+        let sid = chrono::Utc::now().timestamp_millis().to_string();
         let framed = frame_grpc_web(&payload);
         let resp = self
             .http
@@ -176,6 +177,16 @@ impl BaleEngine {
             .header("X-Grpc-Web", "1")
             .header("Origin", "https://web.bale.ai")
             .header("Referer", "https://web.bale.ai/")
+            .header("app_version", "193962")
+            .header("browser_type", "1")
+            .header("browser_version", "135.0.0.0")
+            .header("os_type", "4")
+            .header("session_id", &sid)
+            .header("mt_app_version", "193962")
+            .header("mt_browser_type", "1")
+            .header("mt_browser_version", "135.0.0.0")
+            .header("mt_os_type", "4")
+            .header("mt_session_id", &sid)
             .body(framed)
             .send()
             .await
